@@ -133,5 +133,8 @@ export async function handleStartCommand(message, ownerId, rawPayload = '') {
 
   const html = sections.join('\n\n');
   const label = ownerConns.length ? 'startDashboard' : 'startNoConnection';
-  await replyToPrivateMessage(message, html, label);
+  const replyMarkup = {
+    inline_keyboard: [[{ text: '⚙️ Settings', callback_data: 'cfg:open' }]],
+  };
+  await replyToPrivateMessage(message, html, label, { replyMarkup });
 }

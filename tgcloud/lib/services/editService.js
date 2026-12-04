@@ -10,6 +10,7 @@ import { deliverEditDiffReport, deliverUnarchivedEditReport } from '../delivery/
 import { buildMessageRecord, extractMessageContent } from '../media/extractor.js';
 import { formatSenderRaw } from '../media/formatting.js';
 import { isMeaningfulEdit } from '../media/textEdit.js';
+import { isRichTextReportsEnabled } from '../settings/service.js';
 
 function buildEditSnapshot(storedRow, editedAt) {
   return {
@@ -90,7 +91,11 @@ export async function handleEditedBusinessMessage(message) {
 
     const inserted = await insertMessage(record);
     if (inserted) {
-      await deliverUnarchivedEditReport(conn.ownerChatId, inserted, senderRaw, chatRaw, editedAt, { peer });
+      const reportOpts =
+        inserted.mediaType === 'text'
+          ? { peer, useRichTextReports: await isRichTextReportsEnabled() }
+          : { peer };
+      await deliverUnarchivedEditReport(conn.ownerChatId, inserted, senderRaw, chatRaw, editedAt, reportOpts);
       return;
     }
 
@@ -110,5 +115,9 @@ export async function handleEditedBusinessMessage(message) {
   const applied = await applyMessageEdit(storedRow.id, storedRow.editDate, updateFields, hasNumericEditDate);
   if (!applied) return;
 
-  await deliverEditDiffReport(conn.ownerChatId, storedRow, newContent, senderRaw, chatRaw, editedAt, { peer });
+  const reportOpts =
+    storedRow.mediaType === 'text' && newContent.mediaType === 'text'
+      ? { peer, useRichTextReports: await isRichTextReportsEnabled() }
+      : { peer };
+  await deliverEditDiffReport(conn.ownerChatId, storedRow, newContent, senderRaw, chatRaw, editedAt, reportOpts);
 }

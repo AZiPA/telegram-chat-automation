@@ -1,9 +1,11 @@
 import { getOwnerId, isOwner } from '../config.js';
+import { handleSettingsCommand } from '../settings/ui.js';
 import { handleStartCommand } from './startService.js';
 import { handleAutoDeleteCommand, handleTriggerCommand } from './viewOnceCommandService.js';
 
 const COMMAND_HANDLERS = {
   start: handleStartCommand,
+  settings: handleSettingsCommand,
   trigger: handleTriggerCommand,
   autodelete: handleAutoDeleteCommand,
 };

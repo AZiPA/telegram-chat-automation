@@ -1,61 +1,69 @@
-import { db } from 'sdk';
-import { inArray } from 'sdk/db';
-import { settings } from '../../schema.js';
 import {
   DEFAULT_VIEW_ONCE_TRIGGER,
   DELETE_TRIGGER_REPLY,
   MAX_TRIGGER_LENGTH,
   SETTINGS_KEYS,
 } from '../config.js';
+import {
+  GLOBAL_SCOPE,
+  deleteLegacySettingsByKeys,
+  findAppSettingsByKeys,
+  findLegacySettingsByKeys,
+  upsertAppSetting,
+} from './settingsRepo.js';
 
-async function upsertSetting(key, value) {
-  const now = new Date();
-  await db
-    .insert(settings)
-    .values({ key, value, updatedAt: now })
-    .onConflictDoUpdate({
-      target: settings.key,
-      set: { value, updatedAt: now },
-    })
-    .run();
+const APP_KEY_TRIGGER = 'viewOnceTrigger';
+const APP_KEY_AUTODELETE = 'viewOnceAutoDelete';
+
+function parseAutoDeleteValue(rawValue) {
+  if (typeof rawValue === 'boolean') return rawValue;
+  if (rawValue === 'false') return false;
+  if (rawValue === 'true') return true;
+  return Boolean(DELETE_TRIGGER_REPLY);
 }
 
 /**
- * Reads the Hybrid Smart Trigger configuration from the `settings` table in a single query.
+ * Reads the Hybrid Smart Trigger configuration from `app_settings` (`global` scope) first,
+ * falling back to the legacy `settings` table if absent, then to defaults.
  *
  * @returns {Promise<{ trigger: string, autoDelete: boolean }>}
  */
 export async function getViewOnceConfig() {
-  const rows = await db
-    .select()
-    .from(settings)
-    .where(
-      inArray(settings.key, [
-        SETTINGS_KEYS.VIEW_ONCE_TRIGGER,
-        SETTINGS_KEYS.VIEW_ONCE_AUTODELETE,
-      ])
-    )
-    .all();
+  const appByKey = await findAppSettingsByKeys(
+    [APP_KEY_TRIGGER, APP_KEY_AUTODELETE],
+    GLOBAL_SCOPE
+  );
 
-  const byKey = new Map(rows.map((row) => [row.key, row.value]));
+  const missingLegacyKeys = [];
+  if (!appByKey.has(APP_KEY_TRIGGER)) {
+    missingLegacyKeys.push(SETTINGS_KEYS.VIEW_ONCE_TRIGGER);
+  }
+  if (!appByKey.has(APP_KEY_AUTODELETE)) {
+    missingLegacyKeys.push(SETTINGS_KEYS.VIEW_ONCE_AUTODELETE);
+  }
 
-  const rawTrigger = byKey.get(SETTINGS_KEYS.VIEW_ONCE_TRIGGER);
+  const legacyByKey =
+    missingLegacyKeys.length > 0
+      ? await findLegacySettingsByKeys(missingLegacyKeys)
+      : new Map();
+
+  const rawTrigger = appByKey.has(APP_KEY_TRIGGER)
+    ? appByKey.get(APP_KEY_TRIGGER)
+    : legacyByKey.get(SETTINGS_KEYS.VIEW_ONCE_TRIGGER);
   const trimmedTrigger = typeof rawTrigger === 'string' ? rawTrigger.trim() : '';
   const trigger = trimmedTrigger.length > 0 ? trimmedTrigger : DEFAULT_VIEW_ONCE_TRIGGER;
 
-  const rawAutoDelete = byKey.get(SETTINGS_KEYS.VIEW_ONCE_AUTODELETE);
-  const autoDelete =
-    rawAutoDelete === 'false'
-      ? false
-      : rawAutoDelete === 'true'
-        ? true
-        : Boolean(DELETE_TRIGGER_REPLY);
+  const rawAutoDelete = appByKey.has(APP_KEY_AUTODELETE)
+    ? appByKey.get(APP_KEY_AUTODELETE)
+    : legacyByKey.get(SETTINGS_KEYS.VIEW_ONCE_AUTODELETE);
+  const autoDelete = parseAutoDeleteValue(rawAutoDelete);
 
   return { trigger, autoDelete };
 }
 
 /**
- * Validates and saves the configured view-once trigger text in the `settings` table.
+ * Validates and saves the configured view-once trigger text in `app_settings` (`global` scope),
+ * cleaning up any bridged legacy `settings` row.
  *
  * @param {string} text
  * @returns {Promise<void>}
@@ -69,17 +77,20 @@ export async function setViewOnceTrigger(text) {
     throw new Error(`Trigger text must be between 1 and ${MAX_TRIGGER_LENGTH} characters`);
   }
 
-  await upsertSetting(SETTINGS_KEYS.VIEW_ONCE_TRIGGER, trimmed);
+  await upsertAppSetting(APP_KEY_TRIGGER, trimmed, GLOBAL_SCOPE);
+  await deleteLegacySettingsByKeys([SETTINGS_KEYS.VIEW_ONCE_TRIGGER]);
 }
 
 /**
- * Persists whether exact trigger replies to view-once media should be auto-deleted.
+ * Persists whether exact trigger replies to view-once media should be auto-deleted in
+ * `app_settings` (`global` scope), cleaning up any bridged legacy `settings` row.
  *
  * @param {boolean} enabled
  * @returns {Promise<void>}
  */
 export async function setViewOnceAutoDelete(enabled) {
-  await upsertSetting(SETTINGS_KEYS.VIEW_ONCE_AUTODELETE, enabled ? 'true' : 'false');
+  await upsertAppSetting(APP_KEY_AUTODELETE, Boolean(enabled), GLOBAL_SCOPE);
+  await deleteLegacySettingsByKeys([SETTINGS_KEYS.VIEW_ONCE_AUTODELETE]);
 }
 
 /**
@@ -98,3 +109,4 @@ export function isTriggerReplyMatch(message, configuredTrigger) {
 
   return message.text.trim().toLowerCase() === normalizedTrigger;
 }
+

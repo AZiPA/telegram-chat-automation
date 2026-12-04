@@ -1,6 +1,6 @@
 import { db } from 'sdk';
 import { lt } from 'sdk/db';
-import { messages, rawUpdates } from '../../schema.js';
+import { mediaBatches, messages, rawUpdates, richMessageData } from '../../schema.js';
 import {
   DEBUG_RAW_UPDATES,
   RAW_UPDATES_RETENTION_DAYS,
@@ -31,17 +31,23 @@ export async function logRawUpdate(updateType, payload) {
 }
 
 /**
- * Deletes expired archived messages and raw debug updates based on configured retention windows.
+ * Deletes expired archived messages, raw debug updates, media batches, and rich
+ * message metadata based on configured retention windows and expiry timestamps.
  *
  * @returns {Promise<void>}
  */
 export async function pruneOldRecords() {
   try {
-    const msgCutoff = new Date(Date.now() - RETENTION_DAYS * 86400_000);
-    const rawCutoff = new Date(Date.now() - RAW_UPDATES_RETENTION_DAYS * 86400_000);
+    const now = new Date();
+    const nowMs = now.getTime();
+    const msgCutoff = new Date(nowMs - RETENTION_DAYS * 86400_000);
+    const rawCutoff = new Date(nowMs - RAW_UPDATES_RETENTION_DAYS * 86400_000);
     await db.delete(messages).where(lt(messages.createdAt, msgCutoff)).run();
     await db.delete(rawUpdates).where(lt(rawUpdates.createdAt, rawCutoff)).run();
+    await db.delete(mediaBatches).where(lt(mediaBatches.expiresAt, now)).run();
+    await db.delete(richMessageData).where(lt(richMessageData.createdAt, msgCutoff)).run();
   } catch (err) {
     console.error('pruneOldRecords failed:', err);
   }
 }
+

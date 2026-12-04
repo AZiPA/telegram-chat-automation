@@ -85,3 +85,50 @@ export const contactTopics = table('contact_topics', {
   claimedAt: integer('claimed_at').notNull(),
   updatedAt: integer('updated_at', { mode: 'timestamp' }).default(sql`(unixepoch())`),
 });
+
+export const appSettings = table(
+  'app_settings',
+  {
+    id: text('id').primaryKey(),
+    scope: text('scope').notNull(),
+    key: text('key').notNull(),
+    value: json('value').notNull(),
+    updatedAt: integer('updated_at', { mode: 'timestamp' }).default(sql`(unixepoch())`),
+  },
+  (t) => ({
+    idxAppSettingsScope: index('idx_app_settings_scope').on(t.scope),
+  })
+);
+
+export const richMessageData = table(
+  'rich_message_data',
+  {
+    id: text('id').primaryKey(),
+    chatId: integer('chat_id').notNull(),
+    messageId: integer('message_id').notNull(),
+    rawRich: json('raw_rich').notNull(),
+    mediaItems: json('media_items').notNull(),
+    mediaFingerprint: text('media_fingerprint').notNull(),
+    createdAt: integer('created_at', { mode: 'timestamp' }).default(sql`(unixepoch())`),
+  },
+  (t) => ({
+    idxRichDataCreated: index('idx_rich_data_created').on(t.createdAt),
+  })
+);
+
+export const mediaBatches = table(
+  'media_batches',
+  {
+    id: text('id').primaryKey(),
+    peerChatId: integer('peer_chat_id').notNull(),
+    topicId: integer('topic_id'),
+    sourceType: text('source_type').notNull(),
+    items: json('items').notNull(),
+    cursor: integer('cursor').notNull().default(0),
+    createdAt: integer('created_at', { mode: 'timestamp' }).default(sql`(unixepoch())`),
+    expiresAt: integer('expires_at', { mode: 'timestamp' }).notNull(),
+  },
+  (t) => ({
+    idxMediaBatchesExpires: index('idx_media_batches_expires').on(t.expiresAt),
+  })
+);

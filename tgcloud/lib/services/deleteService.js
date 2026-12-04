@@ -13,6 +13,7 @@ import { sendArchiveCopy } from '../delivery/archiveCopy.js';
 import { sendDeletedBatchDigest } from '../delivery/batchDigest.js';
 import { sendWithPeerTopic } from '../delivery/topics.js';
 import { escapeHtml, formatSenderRaw } from '../media/formatting.js';
+import { isRichTextReportsEnabled } from '../settings/service.js';
 
 function buildSingleDeleteHeader(row, chatRaw, deletedAt) {
   const senderRaw = row.senderName || chatRaw;
@@ -90,7 +91,28 @@ export async function handleDeletedBusinessMessages(payload) {
 
   if (claimedRows.length === 1) {
     const row = claimedRows[0];
-    const res = await sendArchiveCopy(conn.ownerChatId, row, buildSingleDeleteHeader(row, chatRaw, deletedAt), { peer });
+    const archiveOpts =
+      row.mediaType === 'text'
+        ? {
+            peer,
+            useRichTextReports: await isRichTextReportsEnabled(),
+            richDeleteMeta: {
+              senderLabel: row.senderName || chatRaw,
+              chatLabel: chatRaw,
+              sentAt: row.createdAt,
+              deletedAt,
+              messageId: row.messageId,
+              forwardOrigin: row.extra?.forwardOrigin ?? null,
+              isRichMessage: Boolean(row.extra?.isRichMessage),
+            },
+          }
+        : { peer };
+    const res = await sendArchiveCopy(
+      conn.ownerChatId,
+      row,
+      buildSingleDeleteHeader(row, chatRaw, deletedAt),
+      archiveOpts
+    );
     if (!res.ok) await rollbackDeletedClaim([row.id]);
   } else if (claimedRows.length > 1) {
     const { failedIds } = await sendDeletedBatchDigest(

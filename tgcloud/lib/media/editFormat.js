@@ -1,9 +1,10 @@
 import { HEADERS, LABELS, MAX_TEXT_LENGTH, formatHtmlTimestamp, getMediaTypeLabel } from '../config.js';
 import { escapeHtml } from './formatting.js';
+import { getEffectiveMediaType, isTextLikeRow } from './predicates.js';
 
 /** Extracts display text and entity list from an archived or newly edited record. */
 export function getDisplayTextAndEntities(record) {
-  if (record.mediaType === 'text') {
+  if (isTextLikeRow(record)) {
     const hasText = typeof record.text === 'string' && record.text.length > 0;
     return {
       text: hasText ? record.text : LABELS.emptyText,
@@ -20,7 +21,15 @@ export function getDisplayTextAndEntities(record) {
 }
 
 /** Builds HTML header lines for an edit notification. */
-export function buildEditHeaderLines(storedRow, newContent, senderRaw, chatRaw, editedAt, mediaChanged) {
+export function buildEditHeaderLines(
+  storedRow,
+  newContent,
+  senderRaw,
+  chatRaw,
+  editedAt,
+  mediaChanged,
+  mediaSummary = null
+) {
   const lines = [
     HEADERS.editedMessage,
     `${LABELS.sender}: ${escapeHtml(senderRaw || storedRow.senderName || 'Unknown')}`,
@@ -28,15 +37,36 @@ export function buildEditHeaderLines(storedRow, newContent, senderRaw, chatRaw, 
     `${LABELS.editedAt}: ${formatHtmlTimestamp(editedAt)}`,
   ];
   if (mediaChanged) {
+    const oldType = getEffectiveMediaType(storedRow);
+    const newType = getEffectiveMediaType(newContent);
     lines.push(
-      `${LABELS.mediaType}: ${escapeHtml(getMediaTypeLabel(storedRow.mediaType))} → ${escapeHtml(getMediaTypeLabel(newContent.mediaType))}`
+      `${LABELS.mediaType}: ${escapeHtml(getMediaTypeLabel(oldType))} → ${escapeHtml(getMediaTypeLabel(newType))}`
     );
   }
   const forwardOrigin = newContent.extra?.forwardOrigin || storedRow.extra?.forwardOrigin;
   if (forwardOrigin) {
     lines.push(`${LABELS.forwardOrigin}: ${escapeHtml(forwardOrigin)}`);
   }
+  if (typeof mediaSummary === 'string' && mediaSummary.length > 0) {
+    lines.push(escapeHtml(mediaSummary));
+  }
   return lines;
+}
+
+/** Builds HTML header for an edit to a previously unarchived message. */
+export function buildUnarchivedHeaderHtml(record, senderRaw, chatRaw, editedAt) {
+  const lines = [
+    HEADERS.editedUnarchivedMessage,
+    `${LABELS.sender}: ${escapeHtml(senderRaw)}`,
+    `${LABELS.chat}: ${escapeHtml(chatRaw)}`,
+    `${LABELS.mediaType}: ${escapeHtml(getMediaTypeLabel(getEffectiveMediaType(record)))}`,
+    `${LABELS.editedAt}: ${formatHtmlTimestamp(editedAt)}`,
+  ];
+  if (record.extra?.forwardOrigin) {
+    lines.push(`${LABELS.forwardOrigin}: ${escapeHtml(record.extra.forwardOrigin)}`);
+  }
+  lines.push(LABELS.divider);
+  return lines.join('\n');
 }
 
 /** Returns a single-message expandable HTML diff for plain short text edits, or null otherwise. */
@@ -47,8 +77,8 @@ export function tryBuildCompactEditHtml(headerLines, storedRow, newContent) {
   const newText = typeof newContent.text === 'string' ? newContent.text : '';
 
   if (
-    storedRow.mediaType !== 'text' ||
-    newContent.mediaType !== 'text' ||
+    !isTextLikeRow(storedRow) ||
+    !isTextLikeRow(newContent) ||
     oldEntitiesLen > 0 ||
     newEntitiesLen > 0 ||
     oldText.length + newText.length > 3000

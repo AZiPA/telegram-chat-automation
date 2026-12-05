@@ -15,6 +15,7 @@ function buildPerPartClassicFallback(chatId, part) {
       messageThreadId: classicOpts.messageThreadId,
       disableNotification: Boolean(classicOpts.disableNotification),
       replyToMessageId: classicOpts.replyToMessageId,
+      replyMarkup: classicOpts.replyMarkup,
       rethrowTopicError: Boolean(classicOpts.rethrowTopicError),
     });
     return res.ok ? res.message : null;
@@ -62,6 +63,7 @@ export async function sendRichReportSequence(chatId, payloads, options = {}) {
       {
         ...baseOpts,
         replyToMessageId: options.replyToMessageId,
+        replyMarkup: options.replyMarkup,
         label,
       }
     );
@@ -75,6 +77,7 @@ export async function sendRichReportSequence(chatId, payloads, options = {}) {
     const part = payloads[i];
     const replyToMessageId =
       i === 0 ? options.replyToMessageId : firstSent?.message_id;
+    const isLastPart = i === payloads.length - 1;
 
     const sent = await sendRichMessage(
       chatId,
@@ -86,6 +89,7 @@ export async function sendRichReportSequence(chatId, payloads, options = {}) {
       {
         ...baseOpts,
         replyToMessageId,
+        replyMarkup: isLastPart ? options.replyMarkup : undefined,
         label: `${label}:part${i + 1}`,
       }
     );

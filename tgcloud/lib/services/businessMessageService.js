@@ -2,6 +2,7 @@ import { isOwner } from '../config.js';
 import { getActiveOwnerConnection } from '../db/connectionRepo.js';
 import { pruneOldRecords } from '../db/maintenance.js';
 import { insertMessage } from '../db/messageRepo.js';
+import { upsertRichMessageData } from '../db/richDataRepo.js';
 import { buildMessageRecord, extractMessageContent } from '../media/extractor.js';
 import { formatSenderRaw } from '../media/formatting.js';
 import { handleViewOnceReplyTrigger } from './viewOnceService.js';
@@ -39,7 +40,19 @@ export async function handleBusinessMessage(message) {
     createdAt,
   });
 
-  await insertMessage(record);
+  const inserted = await insertMessage(record);
+
+  if (inserted && content.richPayload) {
+    await upsertRichMessageData({
+      connectionId: conn.connectionId,
+      chatId: message.chat.id,
+      messageId: message.message_id,
+      rawRich: content.richPayload.rawRich,
+      mediaItems: content.richPayload.mediaItems,
+      mediaFingerprint: content.richPayload.mediaFingerprint,
+      createdAt,
+    });
+  }
 
   if (!isIncoming && message.reply_to_message) {
     await handleViewOnceReplyTrigger(conn, message);

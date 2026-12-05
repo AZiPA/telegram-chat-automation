@@ -16,12 +16,21 @@ const SECTION_NEW = '🟢 New';
 const PLAIN_EDIT_TITLE = '✏️ Message Edited';
 const PLAIN_UNARCHIVED_TITLE = '✏️ Message Edited (Previous Version Not Archived)';
 
-function buildEditContext({ senderLabel, chatLabel, editedAt, messageId, forwardOrigin, isRichMessage }) {
+function buildEditContext({
+  senderLabel,
+  chatLabel,
+  editedAt,
+  messageId,
+  forwardOrigin,
+  isRichMessage,
+  mediaSummary,
+}) {
   const meta = {
     sender: senderLabel || 'Unknown',
     chat: chatLabel || 'Unknown',
     editedAt,
     forwardOrigin: forwardOrigin || null,
+    mediaSummary: typeof mediaSummary === 'string' && mediaSummary.length > 0 ? mediaSummary : null,
   };
   const footerInfo = { messageId, isRichMessage: Boolean(isRichMessage) };
   return {
@@ -31,13 +40,14 @@ function buildEditContext({ senderLabel, chatLabel, editedAt, messageId, forward
   };
 }
 
-function buildEditMetaLines({ sender, chat, editedAt, forwardOrigin }, useHtmlTime) {
+function buildEditMetaLines({ sender, chat, editedAt, forwardOrigin, mediaSummary }, useHtmlTime) {
   const lines = [
     `${LABELS.sender}: ${escapeRichHtml(sender)}`,
     `${LABELS.chat}: ${escapeRichHtml(chat)}`,
     `${LABELS.editedAt}: ${formatReportTimestamp(editedAt, useHtmlTime)}`,
   ];
   if (forwardOrigin) lines.push(`${LABELS.forwardOrigin}: ${escapeRichHtml(forwardOrigin)}`);
+  if (mediaSummary) lines.push(escapeRichHtml(mediaSummary));
   return lines;
 }
 
@@ -49,6 +59,7 @@ function buildPlainFullEditHeader(title, meta) {
     `${LABELS.editedAt}: ${formatTimestamp(meta.editedAt)}`,
   ];
   if (meta.forwardOrigin) lines.push(`${LABELS.forwardOrigin}: ${meta.forwardOrigin}`);
+  if (meta.mediaSummary) lines.push(meta.mediaSummary);
   return lines;
 }
 

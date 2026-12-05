@@ -5,6 +5,7 @@ import {
   MAX_TEXT_LENGTH,
   USE_RICH_TEXT_REPORTS,
 } from '../config.js';
+import { isRichMessageRow, isTextLikeRow } from '../media/predicates.js';
 import { buildRichDeletePayloads } from '../rich/deleteFormat.js';
 import { isRichTextReportsEnabled } from '../settings/service.js';
 import {
@@ -108,10 +109,11 @@ async function sendClassicArchiveCopy(ownerChatId, record, headerHtml, options) 
     replyToMessageId: replyTargetId,
     messageThreadId: options.messageThreadId,
     disableNotification: options.disableNotification,
+    replyMarkup: options.replyMarkup,
     rethrowTopicError: options.rethrowTopicError,
   };
 
-  if (record.mediaType === 'text') {
+  if (isTextLikeRow(record)) {
     const body = typeof record.text === 'string' && record.text.length > 0 ? record.text : LABELS.emptyText;
     return await sendTextSafely(ownerChatId, body, {
       ...textOpts,
@@ -140,7 +142,7 @@ async function sendRichDeleteCopy(ownerChatId, record, headerHtml, options) {
     deletedAt: meta.deletedAt,
     messageId: meta.messageId ?? record.messageId,
     forwardOrigin: meta.forwardOrigin ?? record.extra?.forwardOrigin ?? null,
-    isRichMessage: Boolean(meta.isRichMessage ?? record.extra?.isRichMessage),
+    isRichMessage: Boolean(meta.isRichMessage ?? isRichMessageRow(record)),
   });
 
   return await sendRichReportSequence(ownerChatId, payloads, {
@@ -148,6 +150,7 @@ async function sendRichDeleteCopy(ownerChatId, record, headerHtml, options) {
     messageThreadId: options.messageThreadId,
     disableNotification: Boolean(options.disableNotification),
     replyToMessageId: options.replyToMessageId,
+    replyMarkup: options.replyMarkup,
     rethrowTopicError: Boolean(options.rethrowTopicError),
     singlePartClassicFallback: async (classicOpts) => {
       const res = await sendClassicArchiveCopy(ownerChatId, record, headerHtml, {
@@ -170,13 +173,17 @@ async function resolveUseRichReports(explicitFlag) {
 }
 
 async function sendArchiveCopyInternal(ownerChatId, record, headerHtml, options) {
-  if (record.mediaType === 'text' && options.richDeleteMeta) {
+  let res;
+  if (isTextLikeRow(record) && options.richDeleteMeta) {
     const useRich = await resolveUseRichReports(options.useRichTextReports);
     if (useRich) {
-      return await sendRichDeleteCopy(ownerChatId, record, headerHtml, options);
+      res = await sendRichDeleteCopy(ownerChatId, record, headerHtml, options);
     }
   }
-  return await sendClassicArchiveCopy(ownerChatId, record, headerHtml, options);
+  if (!res) {
+    res = await sendClassicArchiveCopy(ownerChatId, record, headerHtml, options);
+  }
+  return { ...res, threadId: options.messageThreadId };
 }
 
 /** Delivers an archived message copy with optional per-contact topic routing and self-healing. */

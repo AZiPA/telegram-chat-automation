@@ -1,4 +1,5 @@
 import { MAX_TEXT_LENGTH } from '../config.js';
+import { getEffectiveMediaType, isRichMessageRow } from './predicates.js';
 
 function normalizeEntities(entities) {
   if (!Array.isArray(entities) || entities.length === 0) return [];
@@ -13,9 +14,29 @@ function normalizeEntities(entities) {
   }));
 }
 
+function stableExtraString(extra, normalizeRichDefaults) {
+  if (!extra || typeof extra !== 'object') return 'null';
+  const source = normalizeRichDefaults
+    ? {
+        ...extra,
+        isRichMessage: true,
+        richMediaCount: typeof extra.richMediaCount === 'number' ? extra.richMediaCount : 0,
+        mediaFingerprint:
+          typeof extra.mediaFingerprint === 'string' ? extra.mediaFingerprint : '',
+      }
+    : extra;
+  const sorted = {};
+  for (const key of Object.keys(source).sort()) {
+    sorted[key] = source[key];
+  }
+  return JSON.stringify(sorted);
+}
+
 /**
  * Compares archived content against an edited payload, ignoring false-positive
  * updates such as auto-generated link previews where text/entities/media did not change.
+ * Treats legacy `'text' + isRichMessage` and `'rich_message'` as the same type and
+ * detects `extra.mediaFingerprint` changes in O(1).
  *
  * @param {object} oldRow
  * @param {object} newContent
@@ -27,9 +48,20 @@ export function isMeaningfulEdit(oldRow, newContent) {
   if ((oldRow.text ?? null) !== (newContent.text ?? null)) return true;
   if ((oldRow.caption ?? null) !== (newContent.caption ?? null)) return true;
   if ((oldRow.fileUniqueId ?? null) !== (newContent.fileUniqueId ?? null)) return true;
-  if ((oldRow.mediaType ?? null) !== (newContent.mediaType ?? null)) return true;
+  if (getEffectiveMediaType(oldRow) !== getEffectiveMediaType(newContent)) return true;
 
-  if (JSON.stringify(oldRow.extra ?? null) !== JSON.stringify(newContent.extra ?? null)) {
+  const bothRich = isRichMessageRow(oldRow) && isRichMessageRow(newContent);
+  if (bothRich) {
+    const oldFp = typeof oldRow.extra?.mediaFingerprint === 'string' ? oldRow.extra.mediaFingerprint : '';
+    const newFp =
+      typeof newContent.extra?.mediaFingerprint === 'string' ? newContent.extra.mediaFingerprint : '';
+    if (oldFp !== newFp) return true;
+  }
+
+  if (
+    stableExtraString(oldRow.extra ?? null, bothRich) !==
+    stableExtraString(newContent.extra ?? null, bothRich)
+  ) {
     return true;
   }
 

@@ -73,7 +73,7 @@ export function extractMessageContent(msg) {
     const hasExtractedText = rich.text.length > 0;
     const hasFallbackText = !hasExtractedText && typeof msg.text === 'string' && msg.text.length > 0;
     return {
-      mediaType: 'text',
+      mediaType: 'rich_message',
       text: hasExtractedText ? rich.text : hasFallbackText ? msg.text : '',
       caption: null,
       entities: hasFallbackText && Array.isArray(msg.entities) ? msg.entities : null,
@@ -89,6 +89,13 @@ export function extractMessageContent(msg) {
         isRichMessage: true,
         richBlockCount: rich.blockCount,
         hasRichMedia: rich.hasMedia,
+        richMediaCount: rich.mediaItems.length,
+        mediaFingerprint: rich.mediaFingerprint,
+      },
+      richPayload: {
+        rawRich: msg.rich_message,
+        mediaItems: rich.mediaItems,
+        mediaFingerprint: rich.mediaFingerprint,
       },
     };
   }

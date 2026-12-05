@@ -1,4 +1,5 @@
 import { LABELS, MAX_DIGEST_LENGTH, formatTimestamp } from '../config.js';
+import { isTextLikeRow } from '../media/predicates.js';
 import { sendHtmlMessage, sendTextSafely } from './client.js';
 import { sendArchiveCopy } from './archiveCopy.js';
 import { sendAlbumCopy } from './albumCopy.js';
@@ -10,7 +11,7 @@ function buildTextDigestEntry(row) {
     ? `${LABELS.forwardOrigin}: ${row.extra.forwardOrigin}`
     : null;
   const body =
-    row.mediaType === 'text'
+    isTextLikeRow(row)
       ? (typeof row.text === 'string' && row.text.length > 0 ? row.text : LABELS.emptyText)
       : ([row.extra?.summary, row.caption].filter(Boolean).join('\n') || LABELS.otherContent);
   return [metaLine, forwardLine, body].filter(Boolean).join('\n');
@@ -41,7 +42,7 @@ async function sendDeletedBatchDigestInternal(ownerChatId, claimedRows, headerHt
   const textRows = [];
   const mediaRows = [];
   for (const row of claimedRows) {
-    if (row.mediaType === 'text' || row.mediaType === 'other') {
+    if (isTextLikeRow(row) || row.mediaType === 'other') {
       textRows.push(row);
     } else {
       mediaRows.push(row);

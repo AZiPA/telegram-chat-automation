@@ -6,11 +6,14 @@ import {
   insertMessage,
   touchMessageEditDate,
 } from '../db/messageRepo.js';
+import { findRichMessageData, upsertRichMessageData } from '../db/richDataRepo.js';
 import { deliverEditDiffReport, deliverUnarchivedEditReport } from '../delivery/editReport.js';
 import { buildMessageRecord, extractMessageContent } from '../media/extractor.js';
 import { formatSenderRaw } from '../media/formatting.js';
+import { isRichMessageRow, isTextLikeRow } from '../media/predicates.js';
 import { isMeaningfulEdit } from '../media/textEdit.js';
-import { isRichTextReportsEnabled } from '../settings/service.js';
+import { diffRichMediaItems } from '../rich/extractMedia.js';
+import { getSetting, isRichTextReportsEnabled } from '../settings/service.js';
 
 function buildEditSnapshot(storedRow, editedAt) {
   return {
@@ -60,6 +63,28 @@ function buildEditPeer(message) {
   };
 }
 
+async function persistRichPayload(connectionId, chatId, messageId, richPayload, createdAt) {
+  if (!richPayload) return;
+  await upsertRichMessageData({
+    connectionId,
+    chatId,
+    messageId,
+    rawRich: richPayload.rawRich,
+    mediaItems: richPayload.mediaItems,
+    mediaFingerprint: richPayload.mediaFingerprint,
+    createdAt,
+  });
+}
+
+async function resolveRichMediaSettings(needed) {
+  if (!needed) return {};
+  const [richMediaMode, mediaChunkBudget] = await Promise.all([
+    getSetting('richIncomingMedia'),
+    getSetting('mediaChunkBudget'),
+  ]);
+  return { richMediaMode, mediaChunkBudget };
+}
+
 /** Processes `edited_business_message`, recording history and sending silent diff reports. */
 export async function handleEditedBusinessMessage(message) {
   const conn = await getActiveOwnerConnection(message.business_connection_id);
@@ -91,10 +116,23 @@ export async function handleEditedBusinessMessage(message) {
 
     const inserted = await insertMessage(record);
     if (inserted) {
-      const reportOpts =
-        inserted.mediaType === 'text'
-          ? { peer, useRichTextReports: await isRichTextReportsEnabled() }
-          : { peer };
+      await persistRichPayload(
+        conn.connectionId,
+        message.chat.id,
+        message.message_id,
+        newContent.richPayload,
+        createdAt
+      );
+      const richMediaItems = newContent.richPayload?.mediaItems ?? [];
+      const [useRichTextReports, mediaSettings] = await Promise.all([
+        isTextLikeRow(inserted) ? isRichTextReportsEnabled() : Promise.resolve(false),
+        resolveRichMediaSettings(richMediaItems.length > 0),
+      ]);
+      const reportOpts = {
+        peer,
+        ...(isTextLikeRow(inserted) ? { useRichTextReports } : {}),
+        ...(richMediaItems.length > 0 ? { richMediaItems, ...mediaSettings } : {}),
+      };
       await deliverUnarchivedEditReport(conn.ownerChatId, inserted, senderRaw, chatRaw, editedAt, reportOpts);
       return;
     }
@@ -110,14 +148,37 @@ export async function handleEditedBusinessMessage(message) {
     return;
   }
 
+  let richMediaDiff = null;
+  if (isRichMessageRow(storedRow) || isRichMessageRow(newContent)) {
+    const oldRichData = await findRichMessageData(conn.connectionId, message.chat.id, message.message_id);
+    richMediaDiff = diffRichMediaItems(
+      oldRichData?.mediaItems ?? [],
+      newContent.richPayload?.mediaItems ?? []
+    );
+  }
+
   const nextEditDate = hasNumericEditDate ? message.edit_date : storedRow.editDate ?? null;
   const updateFields = buildEditUpdateFields(storedRow, newContent, senderRaw, editedAt, nextEditDate);
   const applied = await applyMessageEdit(storedRow.id, storedRow.editDate, updateFields, hasNumericEditDate);
   if (!applied) return;
 
-  const reportOpts =
-    storedRow.mediaType === 'text' && newContent.mediaType === 'text'
-      ? { peer, useRichTextReports: await isRichTextReportsEnabled() }
-      : { peer };
+  await persistRichPayload(
+    conn.connectionId,
+    message.chat.id,
+    message.message_id,
+    newContent.richPayload,
+    storedRow.createdAt ?? editedAt
+  );
+
+  const isTextLikePair = isTextLikeRow(storedRow) && isTextLikeRow(newContent);
+  const [useRichTextReports, mediaSettings] = await Promise.all([
+    isTextLikePair ? isRichTextReportsEnabled() : Promise.resolve(false),
+    resolveRichMediaSettings(Boolean(richMediaDiff?.changed)),
+  ]);
+  const reportOpts = {
+    peer,
+    ...(isTextLikePair ? { useRichTextReports } : {}),
+    ...(richMediaDiff?.changed ? { richMediaDiff, ...mediaSettings } : {}),
+  };
   await deliverEditDiffReport(conn.ownerChatId, storedRow, newContent, senderRaw, chatRaw, editedAt, reportOpts);
 }

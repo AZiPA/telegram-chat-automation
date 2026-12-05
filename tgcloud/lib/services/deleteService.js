@@ -8,12 +8,15 @@ import {
 } from '../config.js';
 import { getActiveOwnerConnection } from '../db/connectionRepo.js';
 import { claimDeletedBatch, findMessagesByIds, rollbackDeletedClaim } from '../db/messageRepo.js';
+import { findRichMessageData } from '../db/richDataRepo.js';
 import { sendHtmlMessage } from '../delivery/client.js';
 import { sendArchiveCopy } from '../delivery/archiveCopy.js';
 import { sendDeletedBatchDigest } from '../delivery/batchDigest.js';
+import { deliverWithRichMedia } from '../delivery/mediaChunkRunner.js';
 import { sendWithPeerTopic } from '../delivery/topics.js';
 import { escapeHtml, formatSenderRaw } from '../media/formatting.js';
-import { isRichTextReportsEnabled } from '../settings/service.js';
+import { getEffectiveMediaType, isRichMessageRow, isTextLikeRow } from '../media/predicates.js';
+import { getSetting, isRichTextReportsEnabled } from '../settings/service.js';
 
 function buildSingleDeleteHeader(row, chatRaw, deletedAt) {
   const senderRaw = row.senderName || chatRaw;
@@ -21,7 +24,7 @@ function buildSingleDeleteHeader(row, chatRaw, deletedAt) {
     HEADERS.deletedMessage,
     `${LABELS.sender}: ${escapeHtml(senderRaw)}`,
     `${LABELS.chat}: ${escapeHtml(chatRaw)}`,
-    `${LABELS.mediaType}: ${escapeHtml(getMediaTypeLabel(row.mediaType))}`,
+    `${LABELS.mediaType}: ${escapeHtml(getMediaTypeLabel(getEffectiveMediaType(row)))}`,
     `${LABELS.sentAt}: ${formatHtmlTimestamp(row.createdAt)}`,
     `${LABELS.deletedAt}: ${formatHtmlTimestamp(deletedAt)}`,
   ];
@@ -91,28 +94,52 @@ export async function handleDeletedBusinessMessages(payload) {
 
   if (claimedRows.length === 1) {
     const row = claimedRows[0];
-    const archiveOpts =
-      row.mediaType === 'text'
-        ? {
-            peer,
-            useRichTextReports: await isRichTextReportsEnabled(),
-            richDeleteMeta: {
-              senderLabel: row.senderName || chatRaw,
-              chatLabel: chatRaw,
-              sentAt: row.createdAt,
-              deletedAt,
-              messageId: row.messageId,
-              forwardOrigin: row.extra?.forwardOrigin ?? null,
-              isRichMessage: Boolean(row.extra?.isRichMessage),
-            },
-          }
-        : { peer };
-    const res = await sendArchiveCopy(
-      conn.ownerChatId,
-      row,
-      buildSingleDeleteHeader(row, chatRaw, deletedAt),
-      archiveOpts
-    );
+    const isTextLike = isTextLikeRow(row);
+    const isRich = isRichMessageRow(row);
+    const richData = isRich
+      ? await findRichMessageData(conn.connectionId, row.chatId, row.messageId)
+      : null;
+    const richMediaItems = Array.isArray(richData?.mediaItems) ? richData.mediaItems : [];
+
+    const [useRichTextReports, richMediaMode, mediaChunkBudget] = await Promise.all([
+      isTextLike ? isRichTextReportsEnabled() : Promise.resolve(false),
+      richMediaItems.length > 0 ? getSetting('richIncomingMedia') : Promise.resolve('text_only'),
+      richMediaItems.length > 0 ? getSetting('mediaChunkBudget') : Promise.resolve(undefined),
+    ]);
+
+    const archiveOpts = isTextLike
+      ? {
+          peer,
+          useRichTextReports,
+          richDeleteMeta: {
+            senderLabel: row.senderName || chatRaw,
+            chatLabel: chatRaw,
+            sentAt: row.createdAt,
+            deletedAt,
+            messageId: row.messageId,
+            forwardOrigin: row.extra?.forwardOrigin ?? null,
+            isRichMessage: isRich,
+          },
+        }
+      : { peer };
+
+    const headerHtml = buildSingleDeleteHeader(row, chatRaw, deletedAt);
+    const res = await deliverWithRichMedia({
+      ownerChatId: conn.ownerChatId,
+      peerChatId: row.chatId,
+      sourceType: 'rich_delete',
+      items: richMediaItems,
+      mode: richMediaMode,
+      budget: mediaChunkBudget,
+      disableNotification: false,
+      sendReport: (replyMarkup) =>
+        sendArchiveCopy(
+          conn.ownerChatId,
+          row,
+          headerHtml,
+          replyMarkup ? { ...archiveOpts, replyMarkup } : archiveOpts
+        ),
+    });
     if (!res.ok) await rollbackDeletedClaim([row.id]);
   } else if (claimedRows.length > 1) {
     const { failedIds } = await sendDeletedBatchDigest(

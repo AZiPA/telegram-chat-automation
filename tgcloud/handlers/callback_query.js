@@ -2,12 +2,17 @@ import { DEBUG_RAW_UPDATES, getOwnerId, isOwner } from '../lib/config.js';
 import { logRawUpdate } from '../lib/db/maintenance.js';
 import { answerCallbackQuery } from '../lib/delivery/interactiveClient.js';
 import {
+  MEDIA_CHUNK_CALLBACK_PREFIX,
+  handleMediaChunkCallback,
+} from '../lib/delivery/mediaChunkRunner.js';
+import {
   SETTINGS_CALLBACK_PREFIX,
   handleSettingsCallback,
 } from '../lib/settings/ui.js';
 
 const CALLBACK_ROUTES = [
   { prefix: SETTINGS_CALLBACK_PREFIX, handle: handleSettingsCallback },
+  { prefix: MEDIA_CHUNK_CALLBACK_PREFIX, handle: handleMediaChunkCallback },
 ];
 
 /**
@@ -33,22 +38,29 @@ export default async function (query, ctx) {
 
   if (!isOwner(query.from?.id, ownerId)) return;
 
+  const data = typeof query.data === 'string' ? query.data : '';
+  const isSettingsAction = data.startsWith(SETTINGS_CALLBACK_PREFIX);
+  const isMediaChunkAction = data.startsWith(MEDIA_CHUNK_CALLBACK_PREFIX);
+
   const msg = query.message;
   if (!msg || msg.date === 0 || typeof msg.message_id !== 'number') {
-    await answerCallbackQuery(query.id, {
-      text: 'This menu expired. Send /settings to reopen.',
-    });
+    const expiredText = isSettingsAction
+      ? 'This menu expired. Send /settings to reopen.'
+      : isMediaChunkAction
+        ? 'This media batch button has expired.'
+        : 'This button has expired.';
+    await answerCallbackQuery(query.id, { text: expiredText });
     return;
   }
 
   if (msg.chat?.type !== 'private') {
-    await answerCallbackQuery(query.id, {
-      text: 'Settings are only available in private chat.',
-    });
+    const privateText = isSettingsAction
+      ? 'Settings are only available in private chat.'
+      : 'This action is only available in private chat.';
+    await answerCallbackQuery(query.id, { text: privateText });
     return;
   }
 
-  const data = typeof query.data === 'string' ? query.data : '';
   const route = CALLBACK_ROUTES.find((entry) => data.startsWith(entry.prefix));
 
   if (!route) {
@@ -58,10 +70,17 @@ export default async function (query, ctx) {
     return;
   }
 
+  let answered = false;
   try {
-    await route.handle(query, ownerId);
+    await route.handle(query, ownerId, {
+      markAnswered: () => {
+        answered = true;
+      },
+    });
   } catch (err) {
     console.error('[callback_query] Route failed:', err?.message ?? err);
-    await answerCallbackQuery(query.id, { text: 'Something went wrong.' });
+    if (!answered) {
+      await answerCallbackQuery(query.id, { text: 'Something went wrong.' });
+    }
   }
 }

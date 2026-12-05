@@ -97,8 +97,24 @@ function extractBaseStructuredContent(msg) {
   return null;
 }
 
+function extractViaBot(viaBot) {
+  if (!viaBot || typeof viaBot !== 'object') return null;
+  const id = typeof viaBot.id === 'number' && Number.isSafeInteger(viaBot.id) ? viaBot.id : null;
+  const username =
+    typeof viaBot.username === 'string' && viaBot.username.trim().length > 0
+      ? viaBot.username.trim().replace(/^@/, '')
+      : null;
+  const firstName =
+    typeof viaBot.first_name === 'string' && viaBot.first_name.trim().length > 0
+      ? viaBot.first_name.trim()
+      : null;
+
+  if (id === null && !username && !firstName) return null;
+  return { id, username, firstName };
+}
+
 /**
- * Extracts structured metadata (contact, venue, location, poll, dice, forward_origin, etc.)
+ * Extracts structured metadata (contact, venue, location, poll, dice, forward_origin, via_bot, etc.)
  * stored in the `messages.extra` JSON column.
  *
  * @param {object|null|undefined} msg
@@ -108,10 +124,15 @@ export function buildStructuredExtra(msg) {
   const forwardOrigin = msg?.forward_origin
     ? formatForwardOrigin(msg.forward_origin)
     : null;
+  const viaBot = extractViaBot(msg?.via_bot);
   const base = extractBaseStructuredContent(msg);
 
-  if (base) {
-    return forwardOrigin ? { ...base, forwardOrigin } : base;
+  if (!base && !forwardOrigin && !viaBot) {
+    return null;
   }
-  return forwardOrigin ? { forwardOrigin } : null;
+
+  const result = base ? { ...base } : {};
+  if (forwardOrigin) result.forwardOrigin = forwardOrigin;
+  if (viaBot) result.viaBot = viaBot;
+  return result;
 }

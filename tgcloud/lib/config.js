@@ -159,6 +159,7 @@ export const LABELS = {
 
 export const MEDIA_TYPE_LABELS = {
   text: 'Text',
+  rich_message: 'Rich Message',
   photo: 'Photo',
   video: 'Video',
   voice: 'Voice Message',

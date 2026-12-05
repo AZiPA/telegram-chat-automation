@@ -1,7 +1,7 @@
 import { db } from 'sdk';
-import { and, eq, gt } from 'sdk/db';
+import { and, eq, sql } from 'sdk/db';
 import { mediaBatches } from '../../schema.js';
-import { RETENTION_DAYS } from '../config.js';
+import { RETENTION_DAYS, toTimestampMs, toUnixSeconds } from '../config.js';
 
 const BASE64URL_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 const ID_BYTE_LEN = 9; // 72 bits -> 12 base64url chars -> "mc:<id>" is 15 UTF-8 bytes (< 24)
@@ -40,23 +40,77 @@ export function generateMediaBatchId() {
   return out.slice(0, 12);
 }
 
-function toTimestampMs(value) {
-  if (value instanceof Date) return value.getTime();
-  const num = Number(value);
-  if (!Number.isFinite(num)) return 0;
-  return num > 1e12 ? num : num * 1000;
+function extractReturningRows(result, opLabel) {
+  if (Array.isArray(result)) return result;
+  if (result && typeof result === 'object' && Array.isArray(result.rows)) {
+    console.warn('[mediaBatchRepo] Unexpected wrapped returning result', {
+      op: opLabel,
+      rowCount: result.rows.length,
+    });
+    return result.rows;
+  }
+  console.warn('[mediaBatchRepo] Non-array returning result', {
+    op: opLabel,
+    resultType: result === null ? 'null' : typeof result,
+  });
+  return [];
+}
+
+function normalizeMediaBatchRow(row, contextLabel) {
+  if (!row || typeof row !== 'object') return null;
+  if (Array.isArray(row.items)) return row;
+
+  if (typeof row.items === 'string') {
+    try {
+      const parsed = JSON.parse(row.items);
+      if (Array.isArray(parsed)) {
+        console.warn('[mediaBatchRepo] Parsed stringified items JSON', {
+          batchId: row.id ?? null,
+          context: contextLabel,
+          count: parsed.length,
+        });
+        return { ...row, items: parsed };
+      }
+      console.error('[mediaBatchRepo] Parsed items JSON is not an array', {
+        batchId: row.id ?? null,
+        context: contextLabel,
+        parsedType: parsed === null ? 'null' : typeof parsed,
+      });
+      return { ...row, items: null };
+    } catch (err) {
+      console.error('[mediaBatchRepo] Failed to parse stringified items JSON', {
+        batchId: row.id ?? null,
+        context: contextLabel,
+        errorName: err?.name ?? 'Error',
+      });
+      return { ...row, items: null };
+    }
+  }
+
+  console.error('[mediaBatchRepo] Invalid batch items shape', {
+    batchId: row.id ?? null,
+    context: contextLabel,
+    itemsType: row.items === null ? 'null' : typeof row.items,
+  });
+  return { ...row, items: null };
 }
 
 /**
  * Returns true if the given `media_batches` row is missing or past its `expiresAt` timestamp.
+ * Supports `Date` (including cross-realm), unix seconds/ms numbers, numeric strings, and ISO strings,
+ * and treats epoch `0` explicitly without falling back to `Date.now()`.
  *
  * @param {object|null|undefined} batch
- * @param {Date} [now=new Date()]
+ * @param {Date|number|string} [now=new Date()]
  * @returns {boolean}
  */
 export function isMediaBatchExpired(batch, now = new Date()) {
-  if (!batch || batch.expiresAt == null) return true;
-  return toTimestampMs(batch.expiresAt) <= now.getTime();
+  if (!batch || batch.expiresAt === null || batch.expiresAt === undefined) return true;
+  const expiresMs = toTimestampMs(batch.expiresAt);
+  if (expiresMs === null) return true;
+  const parsedNowMs = now !== null && now !== undefined ? toTimestampMs(now) : Date.now();
+  const effectiveNowMs = parsedNowMs !== null ? parsedNowMs : Date.now();
+  return expiresMs <= effectiveNowMs;
 }
 
 /**
@@ -91,7 +145,7 @@ export async function createMediaBatch({
 
   for (let attempt = 0; attempt < MAX_CREATE_ATTEMPTS; attempt += 1) {
     const id = generateMediaBatchId();
-    const rows = await db
+    const result = await db
       .insert(mediaBatches)
       .values({
         id,
@@ -106,8 +160,16 @@ export async function createMediaBatch({
       .onConflictDoNothing()
       .returning();
 
-    if (rows[0]) {
-      return rows[0];
+    const rows = extractReturningRows(result, 'createMediaBatch');
+    const created = rows[0];
+    if (created && typeof created.id === 'string' && created.id.length > 0) {
+      return normalizeMediaBatchRow(created, 'create');
+    }
+    if (created) {
+      console.warn('[mediaBatchRepo] Created row missing valid string id', {
+        attempt,
+        idType: created.id === null ? 'null' : typeof created.id,
+      });
     }
   }
 
@@ -122,21 +184,24 @@ export async function createMediaBatch({
  */
 export async function findMediaBatch(batchId) {
   if (typeof batchId !== 'string' || batchId.length === 0) return null;
-  return await db
+  const row = await db
     .select()
     .from(mediaBatches)
     .where(eq(mediaBatches.id, batchId))
     .get();
+  return normalizeMediaBatchRow(row, 'find');
 }
 
 /**
  * Atomically claims a cursor range via compare-and-swap (`cursor === expectedCursor` and unexpired).
- * Returns the updated row on success, or `null` on CAS miss / expiry.
+ * Compares `expires_at` (`mode: 'timestamp'`, unix seconds) against an explicit integer parameter
+ * via `sql` so standalone operators never suffer `Date` serialization drift in SQLite.
+ * Returns the normalized updated row on success, or `null` on CAS miss / expiry.
  *
  * @param {string} batchId
  * @param {number} expectedCursor
  * @param {number} nextCursor
- * @param {Date} [now=new Date()]
+ * @param {Date|number|string} [now=new Date()]
  * @returns {Promise<object|null>}
  */
 export async function advanceMediaBatchCursor(
@@ -145,24 +210,27 @@ export async function advanceMediaBatchCursor(
   nextCursor,
   now = new Date()
 ) {
-  const rows = await db
+  const nowSec = toUnixSeconds(now);
+  const result = await db
     .update(mediaBatches)
     .set({ cursor: nextCursor })
     .where(
       and(
         eq(mediaBatches.id, batchId),
         eq(mediaBatches.cursor, expectedCursor),
-        gt(mediaBatches.expiresAt, now)
+        sql`${mediaBatches.expiresAt} > ${nowSec}`
       )
     )
     .returning();
 
-  return rows[0] ?? null;
+  const rows = extractReturningRows(result, 'advanceMediaBatchCursor');
+  return rows[0] ? normalizeMediaBatchRow(rows[0], 'advance') : null;
 }
 
 /**
  * Conditionally rolls back `cursor` from `claimedCursor` to `previousCursor` after a
- * transient Telegram send failure (429/5xx/network) so the next tap resumes without duplicates.
+ * transient Telegram send failure (429/5xx/network) or unexpected error so the next tap
+ * resumes without duplicates.
  *
  * @param {string} batchId
  * @param {number} claimedCursor
@@ -170,12 +238,13 @@ export async function advanceMediaBatchCursor(
  * @returns {Promise<boolean>}
  */
 export async function rollbackMediaBatchCursor(batchId, claimedCursor, previousCursor) {
-  const rows = await db
+  const result = await db
     .update(mediaBatches)
     .set({ cursor: previousCursor })
     .where(and(eq(mediaBatches.id, batchId), eq(mediaBatches.cursor, claimedCursor)))
     .returning();
 
+  const rows = extractReturningRows(result, 'rollbackMediaBatchCursor');
   return rows.length > 0;
 }
 

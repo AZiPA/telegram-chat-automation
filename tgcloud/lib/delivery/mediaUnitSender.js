@@ -4,6 +4,7 @@ import {
   buildNotificationParams,
   buildReplyParams,
   buildThreadParams,
+  isDeletedTopicError,
   safeCall,
   sendTextSafely,
 } from './client.js';
@@ -81,6 +82,7 @@ async function sendMapItem(chatId, item, deliveryOpts) {
   if (!Number.isFinite(item?.latitude) || !Number.isFinite(item?.longitude)) {
     return { status: 'skipped', apiCalls: 0 };
   }
+  const rethrowTopicError = Boolean(deliveryOpts.rethrowTopicError);
   try {
     const sent = await safeCall(
       () =>
@@ -90,7 +92,7 @@ async function sendMapItem(chatId, item, deliveryOpts) {
           longitude: item.longitude,
         }),
       'mediaChunkLocation',
-      { rethrowBadRequest: true }
+      { rethrowBadRequest: true, rethrowTopicError }
     );
     if (!sent) return { status: 'transient_error', apiCalls: 1 };
     if (item.labelPrefix) {
@@ -100,6 +102,7 @@ async function sendMapItem(chatId, item, deliveryOpts) {
     }
     return { status: 'sent', apiCalls: 1 };
   } catch (err) {
+    if (rethrowTopicError && isDeletedTopicError(err)) throw err;
     console.warn('[mediaChunkLocation] Skipping invalid location:', err?.description ?? err?.message);
     return { status: 'skipped', apiCalls: 1 };
   }
@@ -112,14 +115,18 @@ async function sendSingleItem(chatId, item, totalItems, deliveryOpts) {
   const cfg = MEDIA_SEND_MAP[item.mediaType];
   if (!cfg || !item.fileId) return { status: 'skipped', apiCalls: 0 };
 
+  const rethrowTopicError = Boolean(deliveryOpts.rethrowTopicError);
   let replyTargetId = deliveryOpts.replyToMessageId;
+  let labelSent = false;
   if (!cfg.caption && item.labelPrefix) {
     const tag = typeof item.index === 'number' ? ` [#${item.index}]` : '';
     const labelRes = await sendTextSafely(chatId, `${item.labelPrefix}${tag}`, {
       replyToMessageId: replyTargetId,
       messageThreadId: deliveryOpts.messageThreadId,
       disableNotification: Boolean(deliveryOpts.disableNotification),
+      rethrowTopicError,
     });
+    if (labelRes.ok) labelSent = true;
     if (labelRes.message?.message_id) replyTargetId = labelRes.message.message_id;
   }
 
@@ -135,9 +142,11 @@ async function sendSingleItem(chatId, item, totalItems, deliveryOpts) {
   }
   if (cfg.spoiler && item.hasSpoiler === true) params.has_spoiler = true;
 
+  const canRethrowTopic = rethrowTopicError && !labelSent;
   try {
     const sent = await safeCall(() => api[cfg.method](params), `mediaChunk:${cfg.method}`, {
       rethrowBadRequest: true,
+      rethrowTopicError: canRethrowTopic,
     });
     if (!sent) return { status: 'transient_error', apiCalls: 1 };
     if (cfg.caption && captionTooLong) {
@@ -145,6 +154,7 @@ async function sendSingleItem(chatId, item, totalItems, deliveryOpts) {
     }
     return { status: 'sent', apiCalls: 1 };
   } catch (err) {
+    if (canRethrowTopic && isDeletedTopicError(err)) throw err;
     console.warn(`[mediaChunk:${cfg.method}] Skipping unrecoverable media:`, err?.description ?? err?.message);
     return { status: 'skipped', apiCalls: 1 };
   }
@@ -184,6 +194,7 @@ export async function sendPlannedMediaUnit(chatId, unit, totalItems, remainingBu
     };
   }
 
+  const rethrowTopicError = Boolean(deliveryOpts.rethrowTopicError);
   const { media, overflowCaptions } = buildMediaGroupItems(unit.items, totalItems);
   try {
     const sentGroup = await safeCall(
@@ -193,7 +204,7 @@ export async function sendPlannedMediaUnit(chatId, unit, totalItems, remainingBu
           media,
         }),
       'mediaChunkGroup',
-      { rethrowBadRequest: true }
+      { rethrowBadRequest: true, rethrowTopicError }
     );
     if (!sentGroup) {
       return { status: 'paused', deliveredCount: 0, skippedCount: 0, consumedItems: 0, apiCalls: 1 };
@@ -204,6 +215,7 @@ export async function sendPlannedMediaUnit(chatId, unit, totalItems, remainingBu
     }
     return { status: 'ok', deliveredCount: unit.items.length, skippedCount: 0, consumedItems: unit.items.length, apiCalls: 1 };
   } catch (err) {
+    if (rethrowTopicError && isDeletedTopicError(err)) throw err;
     console.warn('[mediaChunkGroup] 400 album error; falling back to single sends:', err?.description ?? err?.message);
     let deliveredCount = 0;
     let skippedCount = 0;
@@ -214,7 +226,10 @@ export async function sendPlannedMediaUnit(chatId, unit, totalItems, remainingBu
       if (apiCalls >= remainingBudget) {
         return { status: 'paused', deliveredCount, skippedCount, consumedItems, apiCalls };
       }
-      const res = await sendSingleItem(chatId, item, totalItems, deliveryOpts);
+      const res = await sendSingleItem(chatId, item, totalItems, {
+        ...deliveryOpts,
+        rethrowTopicError: rethrowTopicError && consumedItems === 0,
+      });
       apiCalls += res.apiCalls;
       if (res.status === 'transient_error') {
         return { status: 'paused', deliveredCount, skippedCount, consumedItems, apiCalls };

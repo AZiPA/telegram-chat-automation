@@ -1,10 +1,11 @@
 import { db } from 'sdk';
-import { lt } from 'sdk/db';
+import { sql } from 'sdk/db';
 import { mediaBatches, messages, rawUpdates, richMessageData } from '../../schema.js';
 import {
   DEBUG_RAW_UPDATES,
   RAW_UPDATES_RETENTION_DAYS,
   RETENTION_DAYS,
+  toUnixSeconds,
 } from '../config.js';
 
 /**
@@ -40,12 +41,13 @@ export async function pruneOldRecords() {
   try {
     const now = new Date();
     const nowMs = now.getTime();
-    const msgCutoff = new Date(nowMs - RETENTION_DAYS * 86400_000);
-    const rawCutoff = new Date(nowMs - RAW_UPDATES_RETENTION_DAYS * 86400_000);
-    await db.delete(messages).where(lt(messages.createdAt, msgCutoff)).run();
-    await db.delete(rawUpdates).where(lt(rawUpdates.createdAt, rawCutoff)).run();
-    await db.delete(mediaBatches).where(lt(mediaBatches.expiresAt, now)).run();
-    await db.delete(richMessageData).where(lt(richMessageData.createdAt, msgCutoff)).run();
+    const nowSec = toUnixSeconds(now);
+    const msgCutoffSec = toUnixSeconds(new Date(nowMs - RETENTION_DAYS * 86400_000));
+    const rawCutoffSec = toUnixSeconds(new Date(nowMs - RAW_UPDATES_RETENTION_DAYS * 86400_000));
+    await db.delete(messages).where(sql`${messages.createdAt} < ${msgCutoffSec}`).run();
+    await db.delete(rawUpdates).where(sql`${rawUpdates.createdAt} < ${rawCutoffSec}`).run();
+    await db.delete(mediaBatches).where(sql`${mediaBatches.expiresAt} < ${nowSec}`).run();
+    await db.delete(richMessageData).where(sql`${richMessageData.createdAt} < ${msgCutoffSec}`).run();
   } catch (err) {
     console.error('pruneOldRecords failed:', err);
   }

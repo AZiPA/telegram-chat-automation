@@ -185,13 +185,15 @@ const TG_TIME_MAX_FUTURE_DAYS = 1097;
 const TG_TIME_MAX_FALLBACK_LENGTH = 31;
 
 /**
- * Parses a Date, unix seconds/milliseconds number, or timestamp string into a positive Date.
- * Returns `null` for unset, non-positive, or invalid inputs.
+ * Parses a Date (including cross-realm Date-like objects), unix seconds/milliseconds
+ * number, numeric string, or ISO/date string into finite epoch milliseconds.
+ * Explicitly preserves epoch `0` (and negative finite epochs); returns `null` only
+ * for unset, boolean, empty, or invalid inputs.
  *
  * @param {unknown} value
- * @returns {Date|null}
+ * @returns {number|null}
  */
-function parseTimestampDate(value) {
+export function toTimestampMs(value) {
   if (
     value === null ||
     value === undefined ||
@@ -201,30 +203,65 @@ function parseTimestampDate(value) {
     return null;
   }
 
-  let date;
-  if (value instanceof Date) {
-    date = value;
+  let ms;
+  if (value instanceof Date || (typeof value === 'object' && typeof value.getTime === 'function')) {
+    ms = value.getTime();
   } else if (typeof value === 'number') {
-    if (!Number.isFinite(value) || value <= 0) return null;
-    date = new Date(value > 1e12 ? value : value * 1000);
+    if (!Number.isFinite(value)) return null;
+    ms = Math.abs(value) > 1e12 ? value : value * 1000;
   } else if (typeof value === 'string') {
     const trimmed = value.trim();
     if (!trimmed) return null;
     if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
       const numeric = Number(trimmed);
-      if (!Number.isFinite(numeric) || numeric <= 0) return null;
-      date = new Date(numeric > 1e12 ? numeric : numeric * 1000);
+      if (!Number.isFinite(numeric)) return null;
+      ms = Math.abs(numeric) > 1e12 ? numeric : numeric * 1000;
     } else {
-      const parsedMs = Date.parse(trimmed);
-      if (!Number.isFinite(parsedMs)) return null;
-      date = new Date(parsedMs);
+      ms = Date.parse(trimmed);
     }
   } else {
     return null;
   }
 
-  if (Number.isNaN(date.getTime()) || date.getTime() <= 0) return null;
-  return date;
+  if (!Number.isFinite(ms)) return null;
+  return ms === 0 ? 0 : ms;
+}
+
+/**
+ * Converts a timestamp input into whole unix seconds (`Math.floor(ms / 1000)`) for
+ * SQLite `integer(..., { mode: 'timestamp' })` comparisons via `sql`.
+ * Explicitly handles numeric `0` (and `new Date(0)`) without falling back to `Date.now()`.
+ *
+ * @param {unknown} value
+ * @param {number} [fallbackMs=Date.now()]
+ * @returns {number}
+ */
+export function toUnixSeconds(value, fallbackMs = Date.now()) {
+  if (value !== null && value !== undefined) {
+    const ms = toTimestampMs(value);
+    if (ms !== null) {
+      const sec = Math.floor(ms / 1000);
+      return sec === 0 ? 0 : sec;
+    }
+  }
+  const safeFallback =
+    typeof fallbackMs === 'number' && Number.isFinite(fallbackMs) ? fallbackMs : Date.now();
+  const sec = Math.floor(safeFallback / 1000);
+  return sec === 0 ? 0 : sec;
+}
+
+/**
+ * Parses a Date, unix seconds/milliseconds number, or timestamp string into a positive Date.
+ * Returns `null` for unset, non-positive, or invalid inputs.
+ *
+ * @param {unknown} value
+ * @returns {Date|null}
+ */
+function parseTimestampDate(value) {
+  const ms = toTimestampMs(value);
+  if (ms === null || ms <= 0) return null;
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime()) || date.getTime() <= 0 ? null : date;
 }
 
 /**

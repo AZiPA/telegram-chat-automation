@@ -10,14 +10,48 @@ import {
   handleSettingsCallback,
 } from '../lib/settings/ui.js';
 
-const CALLBACK_ROUTES = [
-  { prefix: SETTINGS_CALLBACK_PREFIX, handle: handleSettingsCallback },
-  { prefix: MEDIA_CHUNK_CALLBACK_PREFIX, handle: handleMediaChunkCallback },
-];
+const DEFAULT_EXPIRED_TEXT = 'This button has expired.';
+const DEFAULT_PRIVATE_ONLY_TEXT = 'This action is only available in private chat.';
+const UNKNOWN_ACTION_TEXT = 'Action unavailable or expired.';
 
 /**
- * Entry point for `callback_query` updates (interactive Settings menus and future
- * Phase 3B/3C `mc:` media chunk & `md:` markdown export buttons).
+ * Declarative callback route descriptor registry. Future inline callback actions
+ * (e.g. `md:` Markdown export buttons) plug in by appending a descriptor without
+ * adding hardcoded prefix checks to handler guards.
+ *
+ * @type {ReadonlyArray<{
+ *   prefix: string,
+ *   requirePrivate: boolean,
+ *   expiredText: string,
+ *   privateOnlyText: string,
+ *   handle: (query: object, ownerId: number, routeCtx: { markAnswered: () => void, routePrefix: string }) => Promise<void>,
+ * }>}
+ */
+const CALLBACK_ROUTES = Object.freeze([
+  Object.freeze({
+    prefix: SETTINGS_CALLBACK_PREFIX,
+    requirePrivate: true,
+    expiredText: 'This menu expired. Send /settings to reopen.',
+    privateOnlyText: 'Settings are only available in private chat.',
+    handle: handleSettingsCallback,
+  }),
+  Object.freeze({
+    prefix: MEDIA_CHUNK_CALLBACK_PREFIX,
+    requirePrivate: true,
+    expiredText: 'This media batch button has expired.',
+    privateOnlyText: DEFAULT_PRIVATE_ONLY_TEXT,
+    handle: handleMediaChunkCallback,
+  }),
+]);
+
+function resolveCallbackRoute(data) {
+  if (typeof data !== 'string' || data.length === 0) return null;
+  return CALLBACK_ROUTES.find((entry) => data.startsWith(entry.prefix)) ?? null;
+}
+
+/**
+ * Entry point for `callback_query` updates (interactive Settings menus, `mc:` media
+ * chunk continuation buttons, and future inline actions registered in `CALLBACK_ROUTES`).
  *
  * @param {object} query
  * @param {object} [ctx]
@@ -39,33 +73,36 @@ export default async function (query, ctx) {
   if (!isOwner(query.from?.id, ownerId)) return;
 
   const data = typeof query.data === 'string' ? query.data : '';
-  const isSettingsAction = data.startsWith(SETTINGS_CALLBACK_PREFIX);
-  const isMediaChunkAction = data.startsWith(MEDIA_CHUNK_CALLBACK_PREFIX);
+  const route = resolveCallbackRoute(data);
 
   const msg = query.message;
-  if (!msg || msg.date === 0 || typeof msg.message_id !== 'number') {
-    const expiredText = isSettingsAction
-      ? 'This menu expired. Send /settings to reopen.'
-      : isMediaChunkAction
-        ? 'This media batch button has expired.'
-        : 'This button has expired.';
-    await answerCallbackQuery(query.id, { text: expiredText });
+  if (!msg || msg.date === 0 || typeof msg.message_id !== 'number' || msg.chat?.id == null) {
+    if (route) {
+      console.warn('[callback_query] Message expired or inaccessible', {
+        prefix: route.prefix,
+        hasMsg: Boolean(msg),
+        date: msg?.date ?? null,
+        hasMessageId: typeof msg?.message_id === 'number',
+        hasChatId: msg?.chat?.id != null,
+      });
+    }
+    await answerCallbackQuery(query.id, {
+      text: route?.expiredText ?? DEFAULT_EXPIRED_TEXT,
+    });
     return;
   }
 
-  if (msg.chat?.type !== 'private') {
-    const privateText = isSettingsAction
-      ? 'Settings are only available in private chat.'
-      : 'This action is only available in private chat.';
-    await answerCallbackQuery(query.id, { text: privateText });
+  const requirePrivate = route ? route.requirePrivate !== false : true;
+  if (requirePrivate && msg.chat?.type !== 'private') {
+    await answerCallbackQuery(query.id, {
+      text: route?.privateOnlyText ?? DEFAULT_PRIVATE_ONLY_TEXT,
+    });
     return;
   }
-
-  const route = CALLBACK_ROUTES.find((entry) => data.startsWith(entry.prefix));
 
   if (!route) {
     await answerCallbackQuery(query.id, {
-      text: 'Action unavailable or expired.',
+      text: UNKNOWN_ACTION_TEXT,
     });
     return;
   }
@@ -76,9 +113,15 @@ export default async function (query, ctx) {
       markAnswered: () => {
         answered = true;
       },
+      routePrefix: route.prefix,
     });
   } catch (err) {
-    console.error('[callback_query] Route failed:', err?.message ?? err);
+    console.error('[callback_query] Route failed:', {
+      prefix: route.prefix,
+      name: err?.name ?? 'Error',
+      code: err?.code ?? null,
+      message: err?.message ?? String(err),
+    });
     if (!answered) {
       await answerCallbackQuery(query.id, { text: 'Something went wrong.' });
     }

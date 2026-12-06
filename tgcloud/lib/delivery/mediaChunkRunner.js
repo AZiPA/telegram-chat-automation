@@ -8,7 +8,13 @@ import {
 } from '../db/mediaBatchRepo.js';
 import { getSetting } from '../settings/service.js';
 import { isDeletedTopicError, sendHtmlMessage } from './client.js';
-import { answerCallbackQuery, editMessageReplyMarkup, editMessageText } from './interactiveClient.js';
+import {
+  answerCallbackQuery,
+  editMessageReplyMarkup,
+  editMessageText,
+  extractValidTopicThreadId,
+  patchInlineKeyboardByPrefix,
+} from './interactiveClient.js';
 import { planNextMediaUnit, sendPlannedMediaUnit } from './mediaUnitSender.js';
 
 export const MEDIA_CHUNK_CALLBACK_PREFIX = 'mc:';
@@ -20,17 +26,24 @@ const CONTROL_MSG_HTML = '📦 <b>Additional media queued</b>';
 const CONTROL_MSG_PAUSED_HTML = `${CONTROL_MSG_HTML}\n⚠️ Delivery paused — tap again to retry.`;
 const inFlightBatchIds = new Set();
 
-function extractValidTopicThreadId(message) {
-  if (!message || message.is_topic_message === false) return undefined;
-  const raw = message.message_thread_id;
-  return typeof raw === 'number' && raw !== 0 ? raw : undefined;
-}
-
 function resolveCallbackThreadId(msg, batch) {
   const msgThreadId = extractValidTopicThreadId(msg);
   if (msgThreadId !== undefined) return msgThreadId;
   const batchTopicId = batch?.topicId;
   return typeof batchTopicId === 'number' && batchTopicId !== 0 ? batchTopicId : undefined;
+}
+
+/**
+ * Normalizes both `richIncomingMedia` (`'native' | 'on_demand' | 'text_only'`) and
+ * `batchMediaMode` (`'auto_chunk' | 'button_only' | 'text_only'`) into runner modes.
+ *
+ * @param {string|undefined|null} mode
+ * @returns {'native'|'on_demand'|'text_only'}
+ */
+export function normalizeDeliveryMode(mode) {
+  if (mode === 'text_only') return 'text_only';
+  if (mode === 'on_demand' || mode === 'button_only') return 'on_demand';
+  return 'native';
 }
 
 function describeTimestampType(value) {
@@ -81,16 +94,20 @@ async function resolveMediaChunkBudget(explicitBudget) {
   }
 }
 
-/** Builds an inline keyboard button for `mc:<batchId>` (`on_demand`, `initial_retry`, or `next`). */
-export function buildMediaChunkMarkup(batchId, count, kind = 'next') {
+function buildMediaChunkButton(batchId, count, kind = 'next') {
   const text =
     kind === 'on_demand'
       ? `📥 Send ${count} media`
       : kind === 'initial_retry'
         ? `📥 Send media (${count} remaining)`
         : `📥 Send next chunk (${count} remaining)`;
+  return { text, callback_data: `${MEDIA_CHUNK_CALLBACK_PREFIX}${batchId}` };
+}
+
+/** Builds an inline keyboard button for `mc:<batchId>` (`on_demand`, `initial_retry`, or `next`). */
+export function buildMediaChunkMarkup(batchId, count, kind = 'next') {
   return {
-    inline_keyboard: [[{ text, callback_data: `${MEDIA_CHUNK_CALLBACK_PREFIX}${batchId}` }]],
+    inline_keyboard: [[buildMediaChunkButton(batchId, count, kind)]],
   };
 }
 
@@ -109,7 +126,7 @@ export function buildEditDiffMediaItems(diff) {
   ];
 }
 
-/** Orchestrates report delivery with `native` / `on_demand` / `text_only` rich media delivery. */
+/** Orchestrates report delivery with `native`/`auto_chunk`, `on_demand`/`button_only`, or `text_only` media delivery. */
 export async function deliverWithRichMedia({
   ownerChatId,
   peerChatId,
@@ -121,9 +138,10 @@ export async function deliverWithRichMedia({
   sendReport,
 }) {
   const safeItems = Array.isArray(items) ? items : [];
-  if (safeItems.length === 0 || mode === 'text_only') return await sendReport(undefined);
+  const normalizedMode = normalizeDeliveryMode(mode);
+  if (safeItems.length === 0 || normalizedMode === 'text_only') return await sendReport(undefined);
 
-  if (mode === 'on_demand') {
+  if (normalizedMode === 'on_demand') {
     const batch = await createMediaBatch({ peerChatId, topicId: null, sourceType, items: safeItems, cursor: 0 });
     const reportRes = await sendReport(buildMediaChunkMarkup(batch.id, safeItems.length, 'on_demand'));
     if (!reportRes?.ok) await deleteMediaBatch(batch.id);
@@ -185,15 +203,20 @@ export async function deliverWithRichMedia({
   return reportRes;
 }
 
-async function finishCompletedBatchMessage(chatId, messageId, isControlMsg) {
+async function finishCompletedBatchMessage(chatId, messageId, isControlMsg, existingMarkup) {
+  const clearedMarkup = patchInlineKeyboardByPrefix(
+    existingMarkup,
+    MEDIA_CHUNK_CALLBACK_PREFIX,
+    null
+  );
   if (isControlMsg) {
     const editRes = await editMessageText(chatId, messageId, '✅ <b>All media sent.</b>', {
-      replyMarkup: { inline_keyboard: [] },
+      replyMarkup: clearedMarkup,
       label: 'mediaChunkDoneText',
     });
     if (editRes.ok) return;
   }
-  await editMessageReplyMarkup(chatId, messageId, { inline_keyboard: [] }, { label: 'mediaChunkDoneClear' });
+  await editMessageReplyMarkup(chatId, messageId, clearedMarkup, { label: 'mediaChunkDoneClear' });
 }
 
 async function updateRemainingBatchMessage({
@@ -205,9 +228,15 @@ async function updateRemainingBatchMessage({
   isControlMsg,
   hadExtraControlText,
   pausedWithZeroProgress,
+  existingMarkup,
 }) {
   const kind = cursor === 0 ? (isControlMsg ? 'initial_retry' : 'on_demand') : 'next';
-  const replyMarkup = buildMediaChunkMarkup(batchId, remaining, kind);
+  const nextBtn = buildMediaChunkButton(batchId, remaining, kind);
+  const replyMarkup = patchInlineKeyboardByPrefix(
+    existingMarkup,
+    MEDIA_CHUNK_CALLBACK_PREFIX,
+    nextBtn
+  );
 
   if (pausedWithZeroProgress) {
     if (isControlMsg) {
@@ -246,6 +275,7 @@ async function diagnoseAndHandleCasMiss({
   messageId,
   isControlMsg,
   hadExtraControlText,
+  existingMarkup,
   isInitial,
   answerOnce,
 }) {
@@ -265,7 +295,12 @@ async function diagnoseAndHandleCasMiss({
   if (!current || isMediaBatchExpired(current)) {
     console.warn('[mediaChunk] CAS miss: batch missing or expired', meta);
     if (current) await deleteMediaBatch(batchId);
-    await editMessageReplyMarkup(chatId, messageId, { inline_keyboard: [] }, { label: 'mediaChunkExpiredClear' });
+    const clearedMarkup = patchInlineKeyboardByPrefix(
+      existingMarkup,
+      MEDIA_CHUNK_CALLBACK_PREFIX,
+      null
+    );
+    await editMessageReplyMarkup(chatId, messageId, clearedMarkup, { label: 'mediaChunkExpiredClear' });
     if (isInitial && answerOnce) await answerOnce({ text: 'This media batch has expired.' });
     return;
   }
@@ -273,7 +308,7 @@ async function diagnoseAndHandleCasMiss({
   if (Number.isInteger(current.cursor) && current.cursor >= totalItems) {
     console.warn('[mediaChunk] CAS miss: batch already completed', meta);
     await deleteMediaBatch(batchId);
-    await finishCompletedBatchMessage(chatId, messageId, isControlMsg);
+    await finishCompletedBatchMessage(chatId, messageId, isControlMsg, existingMarkup);
     if (isInitial && answerOnce) await answerOnce({ text: 'All media sent' });
     return;
   }
@@ -292,6 +327,7 @@ async function diagnoseAndHandleCasMiss({
         isControlMsg,
         hadExtraControlText,
         pausedWithZeroProgress: false,
+        existingMarkup,
       });
     }
     return;
@@ -448,6 +484,7 @@ export async function handleMediaChunkCallback(query, _ownerId, routeCtx = {}) {
     const msg = query.message;
     const chatId = msg.chat.id;
     const messageId = msg.message_id;
+    const existingMarkup = msg.reply_markup;
     const isControlMsg = typeof msg.text === 'string' && msg.text.startsWith(CONTROL_MSG_PLAIN_PREFIX);
     const hadExtraControlText = isControlMsg && msg.text.trim() !== CONTROL_MSG_PLAIN_PREFIX;
 
@@ -459,7 +496,12 @@ export async function handleMediaChunkCallback(query, _ownerId, routeCtx = {}) {
         expiresAtType: describeTimestampType(batch?.expiresAt),
       });
       if (batch) await deleteMediaBatch(batchId);
-      await editMessageReplyMarkup(chatId, messageId, { inline_keyboard: [] }, { label: 'mediaChunkExpiredClear' });
+      const clearedMarkup = patchInlineKeyboardByPrefix(
+        existingMarkup,
+        MEDIA_CHUNK_CALLBACK_PREFIX,
+        null
+      );
+      await editMessageReplyMarkup(chatId, messageId, clearedMarkup, { label: 'mediaChunkExpiredClear' });
       await answerOnce({ text: 'This media batch has expired.' });
       return;
     }
@@ -482,7 +524,7 @@ export async function handleMediaChunkCallback(query, _ownerId, routeCtx = {}) {
         totalItems: items.length,
       });
       await deleteMediaBatch(batchId);
-      await finishCompletedBatchMessage(chatId, messageId, isControlMsg);
+      await finishCompletedBatchMessage(chatId, messageId, isControlMsg, existingMarkup);
       await answerOnce({ text: 'All media sent' });
       return;
     }
@@ -501,6 +543,7 @@ export async function handleMediaChunkCallback(query, _ownerId, routeCtx = {}) {
         messageId,
         isControlMsg,
         hadExtraControlText,
+        existingMarkup,
         isInitial: true,
         answerOnce,
       });
@@ -544,6 +587,7 @@ export async function handleMediaChunkCallback(query, _ownerId, routeCtx = {}) {
         messageId,
         isControlMsg,
         hadExtraControlText,
+        existingMarkup,
         isInitial: false,
       });
       return;
@@ -551,7 +595,7 @@ export async function handleMediaChunkCallback(query, _ownerId, routeCtx = {}) {
 
     if (cursor >= items.length) {
       await deleteMediaBatch(batchId);
-      await finishCompletedBatchMessage(chatId, messageId, isControlMsg);
+      await finishCompletedBatchMessage(chatId, messageId, isControlMsg, existingMarkup);
       return;
     }
 
@@ -580,6 +624,7 @@ export async function handleMediaChunkCallback(query, _ownerId, routeCtx = {}) {
       isControlMsg,
       hadExtraControlText,
       pausedWithZeroProgress,
+      existingMarkup,
     });
   } finally {
     inFlightBatchIds.delete(batchId);

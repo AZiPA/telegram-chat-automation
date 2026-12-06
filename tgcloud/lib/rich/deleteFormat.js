@@ -59,6 +59,7 @@ export function buildRichDeletePayloads({
   messageId,
   forwardOrigin,
   isRichMessage,
+  extraFooterNotes,
 }) {
   const rawText = typeof text === 'string' ? text : '';
   const meta = {
@@ -68,9 +69,21 @@ export function buildRichDeletePayloads({
     deletedAt,
     forwardOrigin: forwardOrigin || null,
   };
+  const notes = Array.isArray(extraFooterNotes)
+    ? extraFooterNotes.filter((n) => typeof n === 'string' && n.length > 0)
+    : [];
   const footerInfo = { messageId, isRichMessage: Boolean(isRichMessage) };
-  const footerHtml = renderReportFooter(footerInfo);
-  const plainFooter = formatPlainFooter(footerInfo);
+  const baseFooterHtml = renderReportFooter(footerInfo);
+  const footerHtml =
+    notes.length > 0
+      ? baseFooterHtml.replace(
+          /<\/footer>$/,
+          `<br>${notes.map((n) => escapeRichHtml(n)).join('<br>')}</footer>`
+        )
+      : baseFooterHtml;
+  const basePlainFooter = formatPlainFooter(footerInfo);
+  const plainFooter =
+    notes.length > 0 ? [basePlainFooter, ...notes].join('\n') : basePlainFooter;
 
   const renderPart = (chunkText, chunkEnts, useEntities, partIndex, totalParts, useHtmlTime) => {
     const partSuffix = totalParts > 1 ? ` (Part ${partIndex}/${totalParts})` : '';

@@ -6,13 +6,21 @@ import {
   insertMessage,
   touchMessageEditDate,
 } from '../db/messageRepo.js';
+import { createReportExport, deleteReportExport } from '../db/reportExportRepo.js';
 import { findRichMessageData, upsertRichMessageData } from '../db/richDataRepo.js';
 import { deliverEditDiffReport, deliverUnarchivedEditReport } from '../delivery/editReport.js';
+import { buildMarkdownButtonMarkup } from '../delivery/markdownUpload.js';
 import { buildMessageRecord, extractMessageContent } from '../media/extractor.js';
 import { formatSenderRaw } from '../media/formatting.js';
 import { isRichMessageRow, isTextLikeRow } from '../media/predicates.js';
 import { isMeaningfulEdit } from '../media/textEdit.js';
-import { diffRichMediaItems } from '../rich/extractMedia.js';
+import { diffRichMediaItems, formatRichMediaDiffSummary } from '../rich/extractMedia.js';
+import {
+  buildMarkdownFilename,
+  formatEditDiffMarkdown,
+  formatUnarchivedEditMarkdown,
+  shouldAttachMarkdownButton,
+} from '../rich/markdownExport.js';
 import { getSetting, isRichTextReportsEnabled } from '../settings/service.js';
 
 function buildEditSnapshot(storedRow, editedAt) {
@@ -85,6 +93,18 @@ async function resolveRichMediaSettings(needed) {
   return { richMediaMode, mediaChunkBudget };
 }
 
+async function safeDeleteExport(exportId) {
+  if (!exportId) return;
+  try {
+    await deleteReportExport(exportId);
+  } catch (err) {
+    console.warn('[editService] Failed to clean up orphan report_exports row:', {
+      exportId,
+      error: err?.message ?? String(err),
+    });
+  }
+}
+
 /** Processes `edited_business_message`, recording history and sending silent diff reports. */
 export async function handleEditedBusinessMessage(message) {
   const conn = await getActiveOwnerConnection(message.business_connection_id);
@@ -124,16 +144,84 @@ export async function handleEditedBusinessMessage(message) {
         createdAt
       );
       const richMediaItems = newContent.richPayload?.mediaItems ?? [];
-      const [useRichTextReports, mediaSettings] = await Promise.all([
-        isTextLikeRow(inserted) ? isRichTextReportsEnabled() : Promise.resolve(false),
-        resolveRichMediaSettings(richMediaItems.length > 0),
-      ]);
+      const isTextLike = isTextLikeRow(inserted);
+      const isRich = isRichMessageRow(inserted);
+      const [useRichTextReports, markdownFallback, markdownButton, mediaSettings] =
+        await Promise.all([
+          isTextLike ? isRichTextReportsEnabled() : Promise.resolve(false),
+          isTextLike ? getSetting('markdownFallback') : Promise.resolve(false),
+          isTextLike ? getSetting('markdownButton') : Promise.resolve('off'),
+          resolveRichMediaSettings(richMediaItems.length > 0),
+        ]);
+
+      let exportRow = null;
+      let mdMarkup;
+      if (
+        isTextLike &&
+        shouldAttachMarkdownButton(markdownButton, {
+          kind: 'unarchived_edit',
+          isRichMessage: isRich,
+          text: inserted.text,
+        })
+      ) {
+        if (isRich && newContent.richPayload?.rawRich) {
+          exportRow = await createReportExport({
+            kind: 'rich_unarchived_edit',
+            peerChatId: inserted.chatId,
+            payload: {
+              rowId: inserted.id,
+              chatLabel: chatRaw,
+              editedAt: editedAt.toISOString(),
+              rawRich: newContent.richPayload.rawRich,
+            },
+          });
+          mdMarkup = buildMarkdownButtonMarkup(`md:r:${exportRow.id}`);
+        } else {
+          mdMarkup = buildMarkdownButtonMarkup(`md:u:${inserted.id}`);
+        }
+      }
+
+      const mdFilename = buildMarkdownFilename('unarchived_edit', { messageId: inserted.messageId });
       const reportOpts = {
         peer,
-        ...(isTextLikeRow(inserted) ? { useRichTextReports } : {}),
+        ...(isTextLike
+          ? {
+              useRichTextReports,
+              markdownFallback: Boolean(markdownFallback),
+              mdMarkup,
+              partFallbackFilename: mdFilename,
+              buildMarkdownPayload: () => ({
+                content: formatUnarchivedEditMarkdown({
+                  row: inserted,
+                  rawRich: newContent.richPayload?.rawRich ?? null,
+                  chatLabel: chatRaw,
+                  editedAt,
+                }),
+                filename: mdFilename,
+                caption: `📄 Edited message #${inserted.messageId}`,
+              }),
+            }
+          : {}),
         ...(richMediaItems.length > 0 ? { richMediaItems, ...mediaSettings } : {}),
       };
-      await deliverUnarchivedEditReport(conn.ownerChatId, inserted, senderRaw, chatRaw, editedAt, reportOpts);
+
+      let res;
+      try {
+        res = await deliverUnarchivedEditReport(
+          conn.ownerChatId,
+          inserted,
+          senderRaw,
+          chatRaw,
+          editedAt,
+          reportOpts
+        );
+      } catch (err) {
+        await safeDeleteExport(exportRow?.id);
+        throw err;
+      }
+      if (exportRow && (!res?.ok || res?.deliveredAsMarkdown)) {
+        await safeDeleteExport(exportRow.id);
+      }
       return;
     }
 
@@ -148,14 +236,19 @@ export async function handleEditedBusinessMessage(message) {
     return;
   }
 
+  let oldRichData = null;
   let richMediaDiff = null;
-  if (isRichMessageRow(storedRow) || isRichMessageRow(newContent)) {
-    const oldRichData = await findRichMessageData(conn.connectionId, message.chat.id, message.message_id);
+  const isRichPair = isRichMessageRow(storedRow) || isRichMessageRow(newContent);
+  if (isRichPair) {
+    oldRichData = await findRichMessageData(conn.connectionId, message.chat.id, message.message_id);
     richMediaDiff = diffRichMediaItems(
       oldRichData?.mediaItems ?? [],
       newContent.richPayload?.mediaItems ?? []
     );
   }
+  const oldRawRich = oldRichData?.rawRich ?? null;
+  const newRawRich = newContent.richPayload?.rawRich ?? null;
+  const revIdx = Array.isArray(storedRow.editHistory) ? storedRow.editHistory.length : 0;
 
   const nextEditDate = hasNumericEditDate ? message.edit_date : storedRow.editDate ?? null;
   const updateFields = buildEditUpdateFields(storedRow, newContent, senderRaw, editedAt, nextEditDate);
@@ -171,14 +264,88 @@ export async function handleEditedBusinessMessage(message) {
   );
 
   const isTextLikePair = isTextLikeRow(storedRow) && isTextLikeRow(newContent);
-  const [useRichTextReports, mediaSettings] = await Promise.all([
+  const [useRichTextReports, markdownFallback, markdownButton, mediaSettings] = await Promise.all([
     isTextLikePair ? isRichTextReportsEnabled() : Promise.resolve(false),
+    getSetting('markdownFallback'),
+    getSetting('markdownButton'),
     resolveRichMediaSettings(Boolean(richMediaDiff?.changed)),
   ]);
+
+  const oldRawText = isTextLikeRow(storedRow) ? storedRow.text : storedRow.caption;
+  const newRawText = isTextLikeRow(newContent) ? newContent.text : newContent.caption;
+  const mediaSummary = formatRichMediaDiffSummary(richMediaDiff);
+
+  let exportRow = null;
+  let mdMarkup;
+  if (
+    shouldAttachMarkdownButton(markdownButton, {
+      kind: 'edit',
+      isRichMessage: isRichPair,
+      oldText: oldRawText,
+      newText: newRawText,
+    })
+  ) {
+    if (isRichPair && (oldRawRich || newRawRich)) {
+      exportRow = await createReportExport({
+        kind: 'rich_edit',
+        peerChatId: storedRow.chatId,
+        payload: {
+          rowId: storedRow.id,
+          revIdx,
+          chatLabel: chatRaw,
+          editedAt: editedAt.toISOString(),
+          mediaSummary,
+          oldRawRich,
+          newRawRich,
+        },
+      });
+      mdMarkup = buildMarkdownButtonMarkup(`md:r:${exportRow.id}`);
+    } else {
+      mdMarkup = buildMarkdownButtonMarkup(`md:e:${storedRow.id}:${revIdx}`);
+    }
+  }
+
+  const mdFilename = buildMarkdownFilename('edit', { messageId: storedRow.messageId });
   const reportOpts = {
     peer,
     ...(isTextLikePair ? { useRichTextReports } : {}),
+    markdownFallback: Boolean(markdownFallback),
+    mdMarkup,
+    partFallbackFilename: mdFilename,
+    buildMarkdownPayload: () => ({
+      content: formatEditDiffMarkdown({
+        row: { ...storedRow, senderName: senderRaw },
+        before: storedRow,
+        after: newContent,
+        oldRawRich,
+        newRawRich,
+        chatLabel: chatRaw,
+        editedAt,
+        mediaSummary,
+        revisionNumber: revIdx + 1,
+      }),
+      filename: mdFilename,
+      caption: `📄 Edited message #${storedRow.messageId} rev #${revIdx + 1}`,
+    }),
     ...(richMediaDiff?.changed ? { richMediaDiff, ...mediaSettings } : {}),
   };
-  await deliverEditDiffReport(conn.ownerChatId, storedRow, newContent, senderRaw, chatRaw, editedAt, reportOpts);
+
+  let res;
+  try {
+    res = await deliverEditDiffReport(
+      conn.ownerChatId,
+      storedRow,
+      newContent,
+      senderRaw,
+      chatRaw,
+      editedAt,
+      reportOpts
+    );
+  } catch (err) {
+    await safeDeleteExport(exportRow?.id);
+    throw err;
+  }
+  if (exportRow && (!res?.ok || res?.deliveredAsMarkdown)) {
+    await safeDeleteExport(exportRow.id);
+  }
 }

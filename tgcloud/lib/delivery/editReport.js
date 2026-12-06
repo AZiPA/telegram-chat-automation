@@ -12,8 +12,12 @@ import { formatRichMediaDiffSummary } from '../rich/extractMedia.js';
 import { isRichTextReportsEnabled } from '../settings/service.js';
 import { mediaSupportsCaption, sendArchiveCopy } from './archiveCopy.js';
 import { sendHtmlMessage, sendTextSafely } from './client.js';
+import {
+  deliverClassicWithMarkdownFallback,
+  deliverRichWithMarkdownFallback,
+} from './fallbackLadder.js';
+import { mergeReplyMarkups } from './interactiveClient.js';
 import { buildEditDiffMediaItems, deliverWithRichMedia } from './mediaChunkRunner.js';
-import { sendRichReportSequence } from './richSequence.js';
 import { sendWithPeerTopic } from './topics.js';
 
 async function sendPreparedEditPart(chatId, prepared, replyToMessageId, deliveryOpts) {
@@ -65,14 +69,21 @@ async function withEditTopic(ownerChatId, options, fn) {
 }
 
 async function sendClassicEditDiff(ownerChatId, storedRow, newContent, headerLines, compactHtml, mediaChanged, deliveryOpts) {
-  const { replyMarkup, ...baseOpts } = deliveryOpts;
+  const { replyMarkup, rethrowBadRequest, ...baseOpts } = deliveryOpts;
+  const badReqOpt = Boolean(rethrowBadRequest);
   if (compactHtml) {
-    const sent = await sendHtmlMessage(ownerChatId, compactHtml, { ...baseOpts, replyMarkup, label: 'editedCompact' });
+    const sent = await sendHtmlMessage(ownerChatId, compactHtml, {
+      ...baseOpts,
+      replyMarkup,
+      rethrowBadRequest: badReqOpt,
+      label: 'editedCompact',
+    });
     return { ok: Boolean(sent), message: sent ?? null };
   }
 
   const headerMsg = await sendHtmlMessage(ownerChatId, [...headerLines, LABELS.divider].join('\n'), {
     ...baseOpts,
+    rethrowBadRequest: badReqOpt,
     label: 'editedHeader',
   });
   const headerId = headerMsg?.message_id;
@@ -83,13 +94,13 @@ async function sendClassicEditDiff(ownerChatId, storedRow, newContent, headerLin
     ownerChatId,
     prependPrefixWithEntities('🔴 Before:\n', beforePart.text, beforePart.entities),
     headerId,
-    baseOpts
+    { ...baseOpts, rethrowBadRequest: badReqOpt }
   );
   const afterRes = await sendPreparedEditPart(
     ownerChatId,
     prependPrefixWithEntities('🟢 After:\n', afterPart.text, afterPart.entities),
     headerId,
-    { ...baseOpts, replyMarkup }
+    { ...baseOpts, replyMarkup, rethrowBadRequest: badReqOpt }
   );
 
   let allOk = Boolean(headerMsg) && beforeRes.ok && afterRes.ok;
@@ -124,18 +135,28 @@ export async function deliverUnarchivedEditReport(ownerChatId, record, senderRaw
   const isTextLike = isTextLikeRow(record);
   const useRich = isTextLike ? await resolveUseRichReports(options.useRichTextReports) : false;
 
-  const sendReport = async (replyMarkup) => {
+  const sendReport = async (mediaMarkup) => {
+    const combinedMarkup = mergeReplyMarkups(mediaMarkup, options.mdMarkup);
+
     if (!useRich || !isTextLike) {
       const res = await sendArchiveCopy(ownerChatId, record, headerHtml, {
         peer: options.peer,
         messageThreadId: options.messageThreadId,
         rethrowTopicError: options.rethrowTopicError,
         disableNotification: true,
-        replyMarkup,
+        replyMarkup: combinedMarkup,
+        markdownFallback: Boolean(options.markdownFallback),
+        buildMarkdownPayload: options.buildMarkdownPayload,
       });
-      return { ok: Boolean(res?.ok), message: res?.message ?? null, threadId: res?.threadId };
+      return {
+        ok: Boolean(res?.ok),
+        message: res?.message ?? null,
+        deliveredAsMarkdown: Boolean(res?.deliveredAsMarkdown),
+        threadId: res?.threadId,
+      };
     }
 
+    const rawText = typeof record.text === 'string' ? record.text : '';
     const payloads = buildRichUnarchivedEditPayloads({
       text: record.text,
       entities: record.entities,
@@ -148,14 +169,20 @@ export async function deliverUnarchivedEditReport(ownerChatId, record, senderRaw
     });
 
     return await withEditTopic(ownerChatId, options, (deliveryOpts) =>
-      sendRichReportSequence(ownerChatId, payloads, {
+      deliverRichWithMarkdownFallback(ownerChatId, payloads, {
         ...deliveryOpts,
-        replyMarkup,
+        replyMarkup: combinedMarkup,
         label: 'editedUnarchivedRich',
-        singlePartClassicFallback: async (classicOpts) => {
-          const res = await sendArchiveCopy(ownerChatId, record, headerHtml, { ...classicOpts, disableNotification: true });
-          return res.ok ? res.message : null;
-        },
+        markdownFallback: Boolean(options.markdownFallback),
+        isShortText: rawText.length <= MAX_TEXT_LENGTH,
+        buildMarkdownPayload: options.buildMarkdownPayload,
+        partFallbackFilename: options.partFallbackFilename,
+        singlePartClassicSend: async (classicOpts) =>
+          await sendArchiveCopy(ownerChatId, record, headerHtml, {
+            ...classicOpts,
+            disableNotification: true,
+            markdownFallback: false,
+          }),
       })
     );
   };
@@ -181,15 +208,46 @@ export async function deliverEditDiffReport(ownerChatId, storedRow, newContent, 
   const isTextOnlyEdit = isTextLikeRow(storedRow) && isTextLikeRow(newContent) && !mediaChanged;
   const useRich = isTextOnlyEdit ? await resolveUseRichReports(options.useRichTextReports) : false;
 
-  const sendReport = async (replyMarkup) =>
-    await withEditTopic(ownerChatId, options, async (deliveryOpts) => {
+  const sendReport = async (mediaMarkup) => {
+    const combinedMarkup = mergeReplyMarkups(mediaMarkup, options.mdMarkup);
+
+    return await withEditTopic(ownerChatId, options, async (deliveryOpts) => {
       if (!useRich || !isTextOnlyEdit) {
-        return await sendClassicEditDiff(ownerChatId, storedRow, newContent, headerLines, compactHtml, mediaChanged, {
-          ...deliveryOpts,
-          replyMarkup,
-        });
+        if (
+          options.markdownFallback === true &&
+          typeof options.buildMarkdownPayload === 'function'
+        ) {
+          return await deliverClassicWithMarkdownFallback(
+            ownerChatId,
+            (classicOpts) =>
+              sendClassicEditDiff(ownerChatId, storedRow, newContent, headerLines, compactHtml, mediaChanged, {
+                ...deliveryOpts,
+                ...classicOpts,
+                replyMarkup: combinedMarkup,
+              }),
+            {
+              ...deliveryOpts,
+              replyMarkup: combinedMarkup,
+              label: 'editedDiffClassic',
+              markdownFallback: true,
+              buildMarkdownPayload: options.buildMarkdownPayload,
+            }
+          );
+        }
+        const res = await sendClassicEditDiff(
+          ownerChatId,
+          storedRow,
+          newContent,
+          headerLines,
+          compactHtml,
+          mediaChanged,
+          { ...deliveryOpts, replyMarkup: combinedMarkup }
+        );
+        return { ...res, deliveredAsMarkdown: false };
       }
 
+      const oldLen = typeof storedRow.text === 'string' ? storedRow.text.length : 0;
+      const newLen = typeof newContent.text === 'string' ? newContent.text.length : 0;
       const payloads = buildRichEditPayloads({
         oldText: storedRow.text,
         oldEntities: storedRow.entities,
@@ -204,19 +262,22 @@ export async function deliverEditDiffReport(ownerChatId, storedRow, newContent, 
         mediaSummary,
       });
 
-      return await sendRichReportSequence(ownerChatId, payloads, {
+      return await deliverRichWithMarkdownFallback(ownerChatId, payloads, {
         ...deliveryOpts,
-        replyMarkup,
+        replyMarkup: combinedMarkup,
         label: 'editedDiffRich',
-        singlePartClassicFallback: async (classicOpts) => {
-          const res = await sendClassicEditDiff(ownerChatId, storedRow, newContent, headerLines, compactHtml, mediaChanged, {
+        markdownFallback: Boolean(options.markdownFallback),
+        isShortText: compactHtml !== null || oldLen + newLen <= MAX_TEXT_LENGTH,
+        buildMarkdownPayload: options.buildMarkdownPayload,
+        partFallbackFilename: options.partFallbackFilename,
+        singlePartClassicSend: async (classicOpts) =>
+          await sendClassicEditDiff(ownerChatId, storedRow, newContent, headerLines, compactHtml, mediaChanged, {
             ...classicOpts,
             disableNotification: true,
-          });
-          return res.ok ? res.message : null;
-        },
+          }),
       });
     });
+  };
 
   return await deliverWithRichMedia({
     ownerChatId,

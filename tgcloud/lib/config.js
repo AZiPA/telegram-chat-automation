@@ -11,7 +11,7 @@ export const CAPTURE_UNARCHIVED_REPLIES = true;
 export const NOTIFY_UNARCHIVED_DELETES = true;
 export const DEBUG_RAW_UPDATES = false;
 export const MAX_GETFILE_BYTES = 20 * 1024 * 1024;
-export const MAX_DELETE_BATCH = 25;
+export const MAX_DELETE_BATCH = 100;
 
 export const MAX_TEXT_LENGTH = 4096;
 export const MAX_DIGEST_LENGTH = 4000;

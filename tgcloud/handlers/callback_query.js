@@ -2,6 +2,10 @@ import { DEBUG_RAW_UPDATES, getOwnerId, isOwner } from '../lib/config.js';
 import { logRawUpdate } from '../lib/db/maintenance.js';
 import { answerCallbackQuery } from '../lib/delivery/interactiveClient.js';
 import {
+  MARKDOWN_CALLBACK_PREFIX,
+  handleMarkdownCallback,
+} from '../lib/delivery/markdownCallback.js';
+import {
   MEDIA_CHUNK_CALLBACK_PREFIX,
   handleMediaChunkCallback,
 } from '../lib/delivery/mediaChunkRunner.js';
@@ -41,6 +45,13 @@ const CALLBACK_ROUTES = Object.freeze([
     expiredText: 'This media batch button has expired.',
     privateOnlyText: DEFAULT_PRIVATE_ONLY_TEXT,
     handle: handleMediaChunkCallback,
+  }),
+  Object.freeze({
+    prefix: MARKDOWN_CALLBACK_PREFIX,
+    requirePrivate: true,
+    expiredText: 'This export button has expired.',
+    privateOnlyText: DEFAULT_PRIVATE_ONLY_TEXT,
+    handle: handleMarkdownCallback,
   }),
 ]);
 

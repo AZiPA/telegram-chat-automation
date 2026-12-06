@@ -48,6 +48,34 @@ export async function findMessagesByIds(connectionId, chatId, messageIds) {
 }
 
 /**
+ * Fetches a single archived message by its auto-increment primary key `id`.
+ *
+ * @param {number} rowId
+ * @returns {Promise<object|null>}
+ */
+export async function findMessageByRowId(rowId) {
+  if (!Number.isSafeInteger(rowId) || rowId <= 0) return null;
+  return await db.select().from(messages).where(eq(messages.id, rowId)).get();
+}
+
+/**
+ * Fetches multiple archived messages by primary key `id`, sorted ascending by `messageId`.
+ *
+ * @param {number[]} rowIds
+ * @returns {Promise<object[]>}
+ */
+export async function findMessagesByRowIds(rowIds) {
+  if (!Array.isArray(rowIds) || rowIds.length === 0) return [];
+  const uniqueIds = [...new Set(rowIds.filter((id) => Number.isSafeInteger(id) && id > 0))];
+  if (uniqueIds.length === 0) return [];
+
+  const condition =
+    uniqueIds.length === 1 ? eq(messages.id, uniqueIds[0]) : inArray(messages.id, uniqueIds);
+  const rows = await db.select().from(messages).where(condition).all();
+  return rows.sort((a, b) => a.messageId - b.messageId);
+}
+
+/**
  * Inserts a message record if it does not already exist, returning the inserted row or null.
  *
  * @param {object} record

@@ -178,3 +178,102 @@ export async function editMessageReplyMarkup(chatId, messageId, replyMarkup, opt
     return { ok: false, modified: false, message: null };
   }
 }
+
+/**
+ * Extracts a safe Forum Topic `message_thread_id` from a Telegram `Message`,
+ * returning `undefined` when `is_topic_message === false` or the ID is unset/zero.
+ *
+ * @param {object|null|undefined} message
+ * @returns {number|undefined}
+ */
+export function extractValidTopicThreadId(message) {
+  if (!message || message.is_topic_message === false) return undefined;
+  const raw = message.message_thread_id;
+  return typeof raw === 'number' && raw !== 0 ? raw : undefined;
+}
+
+/**
+ * Purely merges one or more Telegram `InlineKeyboardMarkup` objects by concatenating
+ * valid non-empty rows in order (preventing mobile width truncation when long buttons
+ * like `mc:*` coexist with `md:*`) and deduplicating identical `callback_data`.
+ * Returns `undefined` when no buttons remain.
+ *
+ * @param {...(object|null|undefined)} markups
+ * @returns {{ inline_keyboard: Array<Array<object>> }|undefined}
+ */
+export function mergeReplyMarkups(...markups) {
+  const rows = [];
+  const seenCallbacks = new Set();
+
+  for (const markup of markups) {
+    const keyboard = markup?.inline_keyboard;
+    if (!Array.isArray(keyboard)) continue;
+
+    for (const row of keyboard) {
+      if (!Array.isArray(row)) continue;
+      const cleanRow = [];
+      for (const btn of row) {
+        if (!btn || typeof btn !== 'object') continue;
+        if (typeof btn.callback_data === 'string' && btn.callback_data.length > 0) {
+          if (seenCallbacks.has(btn.callback_data)) continue;
+          seenCallbacks.add(btn.callback_data);
+        }
+        cleanRow.push({ ...btn });
+      }
+      if (cleanRow.length > 0) rows.push(cleanRow);
+    }
+  }
+
+  return rows.length > 0 ? { inline_keyboard: rows } : undefined;
+}
+
+/**
+ * Purely patches inline keyboard buttons whose `callback_data` starts with `prefix`:
+ * - When `replacementButton` is provided, replaces the first matching button in place
+ *   (removing any duplicate matching buttons), or appends `[replacementButton]` if none existed.
+ * - When `replacementButton` is `null`/`undefined`, removes all matching buttons and drops empty rows.
+ * All sibling buttons with other prefixes (or URL buttons) are preserved verbatim.
+ *
+ * @param {object|null|undefined} existingMarkup
+ * @param {string} prefix
+ * @param {object|null|undefined} replacementButton
+ * @returns {{ inline_keyboard: Array<Array<object>> }}
+ */
+export function patchInlineKeyboardByPrefix(existingMarkup, prefix, replacementButton) {
+  const keyboard = Array.isArray(existingMarkup?.inline_keyboard)
+    ? existingMarkup.inline_keyboard
+    : [];
+  const hasValidPrefix = typeof prefix === 'string' && prefix.length > 0;
+  const hasReplacement = Boolean(replacementButton && typeof replacementButton === 'object');
+
+  const nextRows = [];
+  let inserted = false;
+
+  for (const row of keyboard) {
+    if (!Array.isArray(row)) continue;
+    const nextRow = [];
+    for (const btn of row) {
+      if (!btn || typeof btn !== 'object') continue;
+      const matches =
+        hasValidPrefix &&
+        typeof btn.callback_data === 'string' &&
+        btn.callback_data.startsWith(prefix);
+
+      if (matches) {
+        if (hasReplacement && !inserted) {
+          nextRow.push({ ...replacementButton });
+          inserted = true;
+        }
+        continue;
+      }
+      nextRow.push({ ...btn });
+    }
+    if (nextRow.length > 0) nextRows.push(nextRow);
+  }
+
+  if (hasReplacement && !inserted) {
+    nextRows.push([{ ...replacementButton }]);
+  }
+
+  return { inline_keyboard: nextRows };
+}

@@ -16,7 +16,10 @@ import {
   sendHtmlMessage,
   sendTextSafely,
 } from './client.js';
-import { sendRichReportSequence } from './richSequence.js';
+import {
+  deliverClassicWithMarkdownFallback,
+  deliverRichWithMarkdownFallback,
+} from './fallbackLadder.js';
 import { sendWithPeerTopic } from './topics.js';
 import { reuploadViewOnceMedia } from './viewOnceUpload.js';
 
@@ -90,6 +93,7 @@ async function sendMediaRecord(ownerChatId, record, replyTargetId, options) {
 }
 
 async function sendClassicArchiveCopy(ownerChatId, record, headerHtml, options) {
+  const rethrowBadRequest = Boolean(options.rethrowBadRequest);
   const headerMsg = headerHtml
     ? await sendHtmlMessage(ownerChatId, headerHtml, {
         label: 'sendArchiveHeader',
@@ -97,6 +101,7 @@ async function sendClassicArchiveCopy(ownerChatId, record, headerHtml, options) 
         messageThreadId: options.messageThreadId,
         disableNotification: options.disableNotification,
         rethrowTopicError: options.rethrowTopicError,
+        rethrowBadRequest,
       })
     : null;
   const replyTargetId = headerMsg?.message_id ?? options.replyToMessageId;
@@ -111,6 +116,7 @@ async function sendClassicArchiveCopy(ownerChatId, record, headerHtml, options) 
     disableNotification: options.disableNotification,
     replyMarkup: options.replyMarkup,
     rethrowTopicError: options.rethrowTopicError,
+    rethrowBadRequest,
   };
 
   if (isTextLikeRow(record)) {
@@ -133,6 +139,7 @@ async function sendClassicArchiveCopy(ownerChatId, record, headerHtml, options) 
 
 async function sendRichDeleteCopy(ownerChatId, record, headerHtml, options) {
   const meta = options.richDeleteMeta;
+  const rawText = typeof record.text === 'string' ? record.text : '';
   const payloads = buildRichDeletePayloads({
     text: record.text,
     entities: record.entities,
@@ -143,23 +150,26 @@ async function sendRichDeleteCopy(ownerChatId, record, headerHtml, options) {
     messageId: meta.messageId ?? record.messageId,
     forwardOrigin: meta.forwardOrigin ?? record.extra?.forwardOrigin ?? null,
     isRichMessage: Boolean(meta.isRichMessage ?? isRichMessageRow(record)),
+    extraFooterNotes: meta.extraFooterNotes,
   });
 
-  return await sendRichReportSequence(ownerChatId, payloads, {
+  return await deliverRichWithMarkdownFallback(ownerChatId, payloads, {
     label: 'deletedTextRich',
     messageThreadId: options.messageThreadId,
     disableNotification: Boolean(options.disableNotification),
     replyToMessageId: options.replyToMessageId,
     replyMarkup: options.replyMarkup,
     rethrowTopicError: Boolean(options.rethrowTopicError),
-    singlePartClassicFallback: async (classicOpts) => {
-      const res = await sendClassicArchiveCopy(ownerChatId, record, headerHtml, {
+    markdownFallback: Boolean(options.markdownFallback),
+    isShortText: rawText.length <= MAX_TEXT_LENGTH,
+    buildMarkdownPayload: options.buildMarkdownPayload,
+    partFallbackFilename: options.partFallbackFilename,
+    singlePartClassicSend: async (classicOpts) =>
+      await sendClassicArchiveCopy(ownerChatId, record, headerHtml, {
         ...options,
         ...classicOpts,
         richDeleteMeta: undefined,
-      });
-      return res.ok ? res.message : null;
-    },
+      }),
   });
 }
 
@@ -181,9 +191,30 @@ async function sendArchiveCopyInternal(ownerChatId, record, headerHtml, options)
     }
   }
   if (!res) {
-    res = await sendClassicArchiveCopy(ownerChatId, record, headerHtml, options);
+    if (
+      isTextLikeRow(record) &&
+      options.markdownFallback === true &&
+      typeof options.buildMarkdownPayload === 'function'
+    ) {
+      res = await deliverClassicWithMarkdownFallback(
+        ownerChatId,
+        (classicOpts) => sendClassicArchiveCopy(ownerChatId, record, headerHtml, { ...options, ...classicOpts }),
+        {
+          label: 'deletedTextClassic',
+          messageThreadId: options.messageThreadId,
+          disableNotification: Boolean(options.disableNotification),
+          replyToMessageId: options.replyToMessageId,
+          replyMarkup: options.replyMarkup,
+          rethrowTopicError: Boolean(options.rethrowTopicError),
+          markdownFallback: true,
+          buildMarkdownPayload: options.buildMarkdownPayload,
+        }
+      );
+    } else {
+      res = await sendClassicArchiveCopy(ownerChatId, record, headerHtml, options);
+    }
   }
-  return { ...res, threadId: options.messageThreadId };
+  return { ...res, deliveredAsMarkdown: Boolean(res?.deliveredAsMarkdown), threadId: options.messageThreadId };
 }
 
 /** Delivers an archived message copy with optional per-contact topic routing and self-healing. */

@@ -5,6 +5,8 @@ import { splitTextSafely } from '../media/textEdit.js';
 const TOPIC_DELETED_RE = /message thread not found|TOPIC_DELETED|TOPIC_CLOSED|thread_id_invalid/i;
 const HTML_PARSE_ERROR_RE = /can't parse entities|ENTITY_DATE_INVALID|ENTITY_DATE_TOO_LONG/i;
 const RICH_METHOD_MISSING_RE = /method not found/i;
+const NON_CONTENT_400_RE =
+  /chat not found|user not found|peer_id_invalid|user is deactivated|bot was blocked|chat_write_forbidden/i;
 const HTML_ENTITY_DECODE_MAP = {
   lt: '<',
   gt: '>',
@@ -41,14 +43,15 @@ export function isRichMethodMissingError(err) {
   );
 }
 
-/** Returns true when `err` is a Bot API 400 content error unrelated to topic state or missing method. */
+/** Returns true when `err` is a Bot API 400 content error unrelated to topic state, chat reachability, or missing method. */
 export function isRichContentError(err) {
   if (!err) return false;
-  return (
-    err.code === 400 &&
-    !isDeletedTopicError(err) &&
-    !isRichMethodMissingError(err)
-  );
+  if (err.code !== 400) return false;
+  if (isDeletedTopicError(err) || isRichMethodMissingError(err)) return false;
+  if (typeof err.description === 'string' && NON_CONTENT_400_RE.test(err.description)) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -156,6 +159,7 @@ export async function sendHtmlMessage(chatId, html, options = {}) {
       label,
       {
         rethrowTopicError: Boolean(options.rethrowTopicError),
+        rethrowBadRequest: Boolean(options.rethrowBadRequest),
         rethrowParseError: true,
       }
     );
@@ -171,6 +175,7 @@ export async function sendHtmlMessage(chatId, html, options = {}) {
       replyToMessageId: options.replyToMessageId,
       replyMarkup: options.replyMarkup,
       rethrowTopicError: Boolean(options.rethrowTopicError),
+      rethrowBadRequest: Boolean(options.rethrowBadRequest),
     });
     return fallbackRes.message;
   }
@@ -217,7 +222,11 @@ export async function sendTextSafely(chatId, text, options = {}) {
     ...buildReplyParams(options.replyToMessageId),
   };
   const replyMarkupParams = buildReplyMarkupParams(options.replyMarkup);
-  const callOpts = { rethrowTopicError: Boolean(options.rethrowTopicError) };
+  const rethrowBadRequest = Boolean(options.rethrowBadRequest);
+  const callOpts = {
+    rethrowTopicError: Boolean(options.rethrowTopicError),
+    rethrowBadRequest,
+  };
 
   if (str.length <= maxLen) {
     const params = { chat_id: chatId, text: str, ...commonParams, ...replyMarkupParams };
@@ -233,10 +242,14 @@ export async function sendTextSafely(chatId, text, options = {}) {
   let allOk = true;
   for (let i = 0; i < chunks.length; i += 1) {
     const chunkMarkup = i === chunks.length - 1 ? replyMarkupParams : {};
+    const chunkCallOpts = {
+      rethrowTopicError: Boolean(options.rethrowTopicError),
+      rethrowBadRequest: rethrowBadRequest && i === 0,
+    };
     const sent = await safeCall(
       () => api.sendMessage({ chat_id: chatId, text: chunks[i], ...commonParams, ...chunkMarkup }),
       'sendTextChunk',
-      callOpts
+      chunkCallOpts
     );
     if (sent) lastSent = sent;
     else allOk = false;

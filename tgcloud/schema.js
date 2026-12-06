@@ -132,3 +132,18 @@ export const mediaBatches = table(
     idxMediaBatchesExpires: index('idx_media_batches_expires').on(t.expiresAt),
   })
 );
+
+export const reportExports = table(
+  'report_exports',
+  {
+    id: text('id').primaryKey(),
+    kind: text('kind').notNull(),
+    peerChatId: integer('peer_chat_id').notNull(),
+    payload: json('payload').notNull(),
+    createdAt: integer('created_at', { mode: 'timestamp' }).default(sql`(unixepoch())`),
+    expiresAt: integer('expires_at', { mode: 'timestamp' }).notNull(),
+  },
+  (t) => ({
+    idxReportExportsExpires: index('idx_report_exports_expires').on(t.expiresAt),
+  })
+);

@@ -1,4 +1,7 @@
-import { extractRichMessage } from '../rich/extract.js';
+import { normalizeRichMessage } from '../rich/core/normalize.js';
+import { computeRichFingerprints } from '../rich/project/fingerprint.js';
+import { projectRichMedia } from '../rich/project/media.js';
+import { projectRichPlain } from '../rich/project/plain.js';
 import { buildStructuredExtra } from './structured.js';
 
 const VIEW_ONCE_MEDIA_TYPES = new Set(['photo', 'video', 'voice', 'video_note']);
@@ -69,12 +72,18 @@ export function extractMessageContent(msg) {
   }
 
   if (msg.rich_message && typeof msg.rich_message === 'object') {
-    const rich = extractRichMessage(msg.rich_message);
-    const hasExtractedText = rich.text.length > 0;
+    const normalized = normalizeRichMessage(msg.rich_message);
+    const plain = projectRichPlain(normalized.canonical, { alreadyUpcast: true });
+    const media = projectRichMedia(normalized.canonical, { alreadyUpcast: true });
+    const fingerprints = computeRichFingerprints(normalized.canonical, {
+      preNormalized: normalized,
+      mediaItems: media.items,
+    });
+    const hasExtractedText = plain.text.length > 0;
     const hasFallbackText = !hasExtractedText && typeof msg.text === 'string' && msg.text.length > 0;
     return {
       mediaType: 'rich_message',
-      text: hasExtractedText ? rich.text : hasFallbackText ? msg.text : '',
+      text: hasExtractedText ? plain.text : hasFallbackText ? msg.text : '',
       caption: null,
       entities: hasFallbackText && Array.isArray(msg.entities) ? msg.entities : null,
       captionEntities: null,
@@ -87,15 +96,20 @@ export function extractMessageContent(msg) {
       extra: {
         ...(extra ?? {}),
         isRichMessage: true,
-        richBlockCount: rich.blockCount,
-        hasRichMedia: rich.hasMedia,
-        richMediaCount: rich.mediaItems.length,
-        mediaFingerprint: rich.mediaFingerprint,
+        richSchemaVer: normalized.schemaVer,
+        richBlockCount: normalized.stats.blockCount,
+        hasRichMedia: media.hasMedia || plain.hasMedia,
+        richMediaCount: media.items.length,
+        mediaFingerprint: fingerprints.mediaFingerprint,
+        contentFingerprint: fingerprints.contentFingerprint,
       },
       richPayload: {
-        rawRich: msg.rich_message,
-        mediaItems: rich.mediaItems,
-        mediaFingerprint: rich.mediaFingerprint,
+        schemaVer: normalized.schemaVer,
+        rawRich: normalized.canonical,
+        mediaItems: media.items,
+        mediaFingerprint: fingerprints.mediaFingerprint,
+        contentFingerprint: fingerprints.contentFingerprint,
+        stats: normalized.stats,
       },
     };
   }

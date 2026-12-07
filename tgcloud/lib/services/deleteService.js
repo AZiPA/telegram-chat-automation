@@ -23,7 +23,7 @@ import {
   buildMarkdownFilename,
   formatSingleDeleteMarkdown,
   shouldAttachMarkdownButton,
-} from '../rich/markdownExport.js';
+} from '../rich/export/reportMarkdown.js';
 import { getSetting, isRichTextReportsEnabled } from '../settings/service.js';
 
 function buildSingleDeleteHeader(row, chatRaw, deletedAt, extraFooterNotes = []) {

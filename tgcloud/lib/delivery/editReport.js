@@ -8,7 +8,7 @@ import {
 import { isRichMessageRow, isTextLikeRow } from '../media/predicates.js';
 import { prependPrefixWithEntities } from '../media/textEdit.js';
 import { buildRichEditPayloads, buildRichUnarchivedEditPayloads } from '../rich/editFormat.js';
-import { formatRichMediaDiffSummary } from '../rich/extractMedia.js';
+import { formatRichMediaDiffSummary } from '../rich/project/media.js';
 import { isRichTextReportsEnabled } from '../settings/service.js';
 import { mediaSupportsCaption, sendArchiveCopy } from './archiveCopy.js';
 import { sendHtmlMessage, sendTextSafely } from './client.js';

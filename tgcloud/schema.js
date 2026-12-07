@@ -106,9 +106,12 @@ export const richMessageData = table(
     id: text('id').primaryKey(),
     chatId: integer('chat_id').notNull(),
     messageId: integer('message_id').notNull(),
+    schemaVer: integer('schema_ver').notNull().default(1),
     rawRich: json('raw_rich').notNull(),
     mediaItems: json('media_items').notNull(),
     mediaFingerprint: text('media_fingerprint').notNull(),
+    contentFingerprint: text('content_fingerprint'),
+    stats: json('stats'),
     createdAt: integer('created_at', { mode: 'timestamp' }).default(sql`(unixepoch())`),
   },
   (t) => ({

@@ -13,7 +13,7 @@ import {
   formatEditDiffMarkdown,
   formatSingleDeleteMarkdown,
   formatUnarchivedEditMarkdown,
-} from '../rich/markdownExport.js';
+} from '../rich/export/reportMarkdown.js';
 import { isDeletedTopicError } from './client.js';
 import {
   answerCallbackQuery,

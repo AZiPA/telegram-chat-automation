@@ -47,9 +47,11 @@ export async function handleBusinessMessage(message) {
       connectionId: conn.connectionId,
       chatId: message.chat.id,
       messageId: message.message_id,
+      schemaVer: content.richPayload.schemaVer,
       rawRich: content.richPayload.rawRich,
-      mediaItems: content.richPayload.mediaItems,
       mediaFingerprint: content.richPayload.mediaFingerprint,
+      contentFingerprint: content.richPayload.contentFingerprint,
+      stats: content.richPayload.stats,
       createdAt,
     });
   }

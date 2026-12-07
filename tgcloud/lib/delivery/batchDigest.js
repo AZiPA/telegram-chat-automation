@@ -13,7 +13,7 @@ import {
   buildMarkdownFilename,
   formatBatchDeleteMarkdown,
   shouldAttachMarkdownButton,
-} from '../rich/markdownExport.js';
+} from '../rich/export/reportMarkdown.js';
 import {
   isDeletedTopicError,
   isRichContentError,

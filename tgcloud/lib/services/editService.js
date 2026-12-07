@@ -14,13 +14,14 @@ import { buildMessageRecord, extractMessageContent } from '../media/extractor.js
 import { formatSenderRaw } from '../media/formatting.js';
 import { isRichMessageRow, isTextLikeRow } from '../media/predicates.js';
 import { isMeaningfulEdit } from '../media/textEdit.js';
-import { diffRichMediaItems, formatRichMediaDiffSummary } from '../rich/extractMedia.js';
 import {
   buildMarkdownFilename,
   formatEditDiffMarkdown,
   formatUnarchivedEditMarkdown,
   shouldAttachMarkdownButton,
-} from '../rich/markdownExport.js';
+} from '../rich/export/reportMarkdown.js';
+import { computeContentFingerprint } from '../rich/project/fingerprint.js';
+import { diffRichMediaItems, formatRichMediaDiffSummary } from '../rich/project/media.js';
 import { getSetting, isRichTextReportsEnabled } from '../settings/service.js';
 
 function buildEditSnapshot(storedRow, editedAt) {
@@ -77,9 +78,11 @@ async function persistRichPayload(connectionId, chatId, messageId, richPayload, 
     connectionId,
     chatId,
     messageId,
+    schemaVer: richPayload.schemaVer,
     rawRich: richPayload.rawRich,
-    mediaItems: richPayload.mediaItems,
     mediaFingerprint: richPayload.mediaFingerprint,
+    contentFingerprint: richPayload.contentFingerprint,
+    stats: richPayload.stats,
     createdAt,
   });
 }
@@ -231,16 +234,35 @@ export async function handleEditedBusinessMessage(message) {
 
   if (hasNumericEditDate && storedRow.editDate === message.edit_date) return;
 
-  if (!isMeaningfulEdit(storedRow, newContent)) {
+  let oldRichData = null;
+  const isRichPair = isRichMessageRow(storedRow) || isRichMessageRow(newContent);
+  let meaningful = isMeaningfulEdit(storedRow, newContent);
+  if (
+    !meaningful &&
+    isRichMessageRow(storedRow) &&
+    isRichMessageRow(newContent) &&
+    !storedRow.extra?.contentFingerprint &&
+    newContent.richPayload?.contentFingerprint
+  ) {
+    oldRichData = await findRichMessageData(conn.connectionId, message.chat.id, message.message_id);
+    if (oldRichData?.rawRich && Array.isArray(oldRichData.rawRich.blocks)) {
+      const oldContentFp = computeContentFingerprint(oldRichData.rawRich);
+      if (oldContentFp && oldContentFp !== newContent.richPayload.contentFingerprint) {
+        meaningful = true;
+      }
+    }
+  }
+
+  if (!meaningful) {
     if (hasNumericEditDate) await touchMessageEditDate(storedRow.id, message.edit_date);
     return;
   }
 
-  let oldRichData = null;
   let richMediaDiff = null;
-  const isRichPair = isRichMessageRow(storedRow) || isRichMessageRow(newContent);
   if (isRichPair) {
-    oldRichData = await findRichMessageData(conn.connectionId, message.chat.id, message.message_id);
+    if (!oldRichData) {
+      oldRichData = await findRichMessageData(conn.connectionId, message.chat.id, message.message_id);
+    }
     richMediaDiff = diffRichMediaItems(
       oldRichData?.mediaItems ?? [],
       newContent.richPayload?.mediaItems ?? []

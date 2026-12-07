@@ -14,7 +14,13 @@ function normalizeEntities(entities) {
   }));
 }
 
-function stableExtraString(extra, normalizeRichDefaults) {
+const LEGACY_RICH_DRIFT_KEYS = new Set([
+  'contentFingerprint',
+  'richSchemaVer',
+  'richBlockCount',
+]);
+
+function stableExtraString(extra, normalizeRichDefaults, ignoreLegacyRichDrift = false) {
   if (!extra || typeof extra !== 'object') return 'null';
   const source = normalizeRichDefaults
     ? {
@@ -27,6 +33,7 @@ function stableExtraString(extra, normalizeRichDefaults) {
     : extra;
   const sorted = {};
   for (const key of Object.keys(source).sort()) {
+    if (ignoreLegacyRichDrift && LEGACY_RICH_DRIFT_KEYS.has(key)) continue;
     sorted[key] = source[key];
   }
   return JSON.stringify(sorted);
@@ -36,7 +43,8 @@ function stableExtraString(extra, normalizeRichDefaults) {
  * Compares archived content against an edited payload, ignoring false-positive
  * updates such as auto-generated link previews where text/entities/media did not change.
  * Treats legacy `'text' + isRichMessage` and `'rich_message'` as the same type and
- * detects `extra.mediaFingerprint` changes in O(1).
+ * detects `extra.mediaFingerprint` and `extra.contentFingerprint` changes in O(1)
+ * while staying false-positive-free on pre-4A rows lacking `contentFingerprint`.
  *
  * @param {object} oldRow
  * @param {object} newContent
@@ -51,16 +59,29 @@ export function isMeaningfulEdit(oldRow, newContent) {
   if (getEffectiveMediaType(oldRow) !== getEffectiveMediaType(newContent)) return true;
 
   const bothRich = isRichMessageRow(oldRow) && isRichMessageRow(newContent);
+  let ignoreLegacyRichDrift = false;
   if (bothRich) {
     const oldFp = typeof oldRow.extra?.mediaFingerprint === 'string' ? oldRow.extra.mediaFingerprint : '';
     const newFp =
       typeof newContent.extra?.mediaFingerprint === 'string' ? newContent.extra.mediaFingerprint : '';
     if (oldFp !== newFp) return true;
+
+    const oldContentFp =
+      typeof oldRow.extra?.contentFingerprint === 'string' ? oldRow.extra.contentFingerprint : '';
+    const newContentFp =
+      typeof newContent.extra?.contentFingerprint === 'string'
+        ? newContent.extra.contentFingerprint
+        : '';
+    if (oldContentFp && newContentFp) {
+      if (oldContentFp !== newContentFp) return true;
+    } else {
+      ignoreLegacyRichDrift = true;
+    }
   }
 
   if (
-    stableExtraString(oldRow.extra ?? null, bothRich) !==
-    stableExtraString(newContent.extra ?? null, bothRich)
+    stableExtraString(oldRow.extra ?? null, bothRich, ignoreLegacyRichDrift) !==
+    stableExtraString(newContent.extra ?? null, bothRich, ignoreLegacyRichDrift)
   ) {
     return true;
   }
